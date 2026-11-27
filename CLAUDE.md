@@ -64,7 +64,14 @@ packages/
   點密度定位（`locateDotClusters`，整幀沒候選時）、aux 追蹤裁切（與主幀同一請求、Worker 先解）。
   全部只掛在 dotted 模式。研究筆記與待試清單 `docs/dpm-research.md`；逐幀工具 `scripts/dm-track.mjs`、
   `scripts/dm-bench.mjs`、`scripts/sim-live.mjs`（鏡射 core 策略，改 core 要同步改它）。
-  **實機成本尚未量**（Node：aux ~13 ms、整幀變體 + 定位 90–120 ms）。
+  **iPad 實機成本尚未量**。2026-11-27 桌機 Chrome（worker p50）：DM 640 整幀變體 + 定位 40 ms、1080 + 就地裁切 200 ms；
+  QR/1D 640 約 9 ms（此輪優化對 QR/1D 量不出差異）。
+- **Worker 不走 `readBarcodes(ImageData)`**（每次呼叫都新配置灰階陣列 + malloc/free heap）：`decoder/zxing-pixmap.ts`
+  直接呼叫 `readBarcodesFromPixmap`（8-bit 灰階）、heap buffer 重用；options 編碼是照 zxing-wasm 內部重建的，
+  **升級 zxing-wasm 要重跑 `zxing-pixmap.integration.test.ts`**。點陣前處理的灰階必須維持 `rgbaToGray` 的係數
+  （77/150/29 >> 8），改成 zxing 的係數（差 ±1 灰階）會讓 sim-live 掉 ~6 幀——調校都是在舊係數上量的。
+- sim-live 對微小擾動與 CPU 負載都敏感（同版本 ±4 幀；機器忙時 40 ms 預算會截斷變體）：比較兩版要跑多個起始幀
+  （`files.slice(k)`）看分佈，並配合與路徑無關的指標（oracle 裁切逐變體命中、定位召回）。
 - 狀態機轉移表是 `STATE_TRANSITIONS` 常數，`pause()`/`resume()` 非法狀態同步 throw，
   `start()`/`stop()` 冪等。多碼掃描逐碼發 `decoded`、以 `frameId` 分組。ROI 用比例。
 

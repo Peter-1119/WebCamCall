@@ -63,6 +63,12 @@ function cropVariants(symbolWidth?: number): DottedVariant[] {
   return out
 }
 
+/** 這次的點陣命中是不是來自整幀送出的那個變體（而不是 aux / 就地候選裁切）。 */
+export function isWholeFrameHit(out: { readonly dottedHit?: boolean; readonly dottedVariant?: DottedVariant; readonly fromAux?: boolean }, sent: DottedVariant): boolean {
+  const v = out.dottedVariant
+  return !!out.dottedHit && !out.fromAux && v !== undefined && v.kernel === sent.kernel && v.polarity === sent.polarity && (v.hat ?? 0) === (sent.hat ?? 0)
+}
+
 export const createScanner: CreateScanner = (video, options = {}) => {
   let opts: ResolvedScannerOptions = resolveOptions(options)
   const emitter = createEmitter()
@@ -188,7 +194,9 @@ export const createScanner: CreateScanner = (video, options = {}) => {
 
     decodeTimes.push(out.decodeMs)
     if (dotted) {
-      if (out.dottedHit) dottedCycler.report(dotted, true)
+      // 只有「整幀的這個變體」命中才記住（sticky）。aux / 就地候選裁切的命中用的是裁切變體（帶 hat），
+      // 記到整幀輪替器上會把它鎖在一個根本沒被試過、或沒有命中的變體上（與 sim-live.mjs 一致）。
+      if (isWholeFrameHit(out, dotted)) dottedCycler.report(dotted, true)
       else if (out.results.length === 0) dottedCycler.report(dotted, false)
     }
 

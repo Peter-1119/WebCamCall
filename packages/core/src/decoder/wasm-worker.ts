@@ -5,15 +5,21 @@
  * 每幀熱路徑：
  * - OffscreenCanvas 重用，只在尺寸改變時重設
  * - `drawImage(bitmap)` + `getImageData()`：唯一的 GPU→CPU 讀回，已離開主執行緒
- * - `readBarcodes(ImageData)`：zxing-wasm 內部會 copy 進 WASM heap，這步無法避免（它的 API 如此）
+ * - RGBA → 灰階**直接寫進重用的 WASM heap buffer**，再呼叫 zxing 的灰階入口（見 zxing-pixmap.ts）；
+ *   不走 `readBarcodes(ImageData)`——它每次呼叫都新配置灰階陣列並 malloc / free heap
+ * - 點陣變體在灰階上做完直接寫進 heap，不再轉回 RGBA
  * - 結果的 `bytes` buffer transfer 回主執行緒
  */
-import { prepareZXingModule, purgeZXingModule, readBarcodes } from 'zxing-wasm/reader'
+import { prepareZXingModule, purgeZXingModule } from 'zxing-wasm/reader'
 import type { ReaderOptions, ReadResult } from 'zxing-wasm/reader'
-import { dilateDots, grayToRgba, locateDotClusters, rgbaToGray } from './morphology'
+import { dilateDots, locateDotClusters } from './morphology'
 import type { DotCluster, DottedVariant, MorphScratch } from './morphology'
 import type { DecodeSource, RawResult, WorkerRequest, WorkerResponse } from './protocol'
 import { resolveWasmFile } from './protocol'
+import { createPixmapReader, encodeReaderOptions } from './zxing-pixmap'
+import type { PixmapReader } from './zxing-pixmap'
+
+type EncodedOptions = ReturnType<typeof encodeReaderOptions>
 
 // 不引入 webworker lib（會與 DOM lib 衝突），只宣告用到的部分
 interface WorkerScope {
@@ -31,14 +37,22 @@ interface CanvasSlot {
 const mainSlot: CanvasSlot = { canvas: null, ctx: null }
 const auxSlot: CanvasSlot = { canvas: null, ctx: null }
 
+/** WASM 模組載入後建立；heap buffer 在這裡重用。 */
+let reader: PixmapReader | null = null
+
 // 點陣膨脹用的重用 buffer（避免每幀配置）
 let grayBuf: Uint8Array | undefined
 let morphScratch: MorphScratch | undefined
-let rgbaBuf: Uint8ClampedArray | undefined
 
-function toImageData(source: DecodeSource, slot: CanvasSlot = mainSlot): ImageData {
+interface Rgba {
+  readonly data: Uint8ClampedArray
+  readonly width: number
+  readonly height: number
+}
+
+function toRgba(source: DecodeSource, slot: CanvasSlot = mainSlot): Rgba {
   if (source.kind === 'pixels') {
-    return new ImageData(new Uint8ClampedArray(source.data), source.width, source.height)
+    return { data: new Uint8ClampedArray(source.data), width: source.width, height: source.height }
   }
   const { bitmap } = source
   const w = bitmap.width
@@ -91,7 +105,7 @@ function candidateWasmFiles(wasmUrl: string | undefined): Array<string | undefin
 }
 
 async function tryPrepare(file: string | undefined) {
-  await prepareZXingModule({
+  return prepareZXingModule({
     overrides: file
       ? { locateFile: (path: string, prefix: string) => (path.endsWith('.wasm') ? file : prefix + path) }
       : {},
@@ -105,7 +119,8 @@ async function handleInit(wasmUrl: string | undefined) {
   for (const file of candidateWasmFiles(wasmUrl)) {
     const label = file ?? 'default CDN'
     try {
-      await tryPrepare(file)
+      const zxing = await tryPrepare(file)
+      reader = createPixmapReader(zxing)
       if (!file && tried.length) {
         // 開發者警告（非使用者文案）：能跑但靠的是外網 CDN，內網部署會失敗。
         // Vite 專案請 `import wasmUrl from '@cclemon/scanner-core/zxing_reader.wasm?url'` 傳進 wasmUrl。
@@ -128,38 +143,33 @@ async function handleInit(wasmUrl: string | undefined) {
 /** 候選裁切用的小 buffer（尺寸隨候選變，重用） */
 let cropGray: Uint8Array | undefined
 let cropScratch: MorphScratch | undefined
-let cropRgba: Uint8ClampedArray | undefined
 
 /**
  * 對每個候選以 `side` 邊長從 `gray` 裁一塊，原圖 + 各變體依序解；命中就把座標加回裁切位移後回傳。
  * 裁切很小（~160²），每個變體 < 5 ms；`deadline` 到就停。
  */
-async function decodeCandidates(
+function decodeCandidates(
+  zx: PixmapReader,
   gray: Uint8Array,
   width: number,
   height: number,
   candidates: readonly DotCluster[],
   side: number,
   variants: readonly DottedVariant[],
-  options: ReaderOptions,
+  options: EncodedOptions,
   deadline: number,
-): Promise<{ results: ReadResult[]; variant?: DottedVariant } | null> {
+): { results: ReadResult[]; variant?: DottedVariant } | null {
   const s = Math.min(side, width, height)
   const n = s * s
   if (!cropGray || cropGray.length !== n) {
     cropGray = new Uint8Array(n)
     cropScratch = { a: new Uint8Array(n), b: new Uint8Array(n) }
-    cropRgba = new Uint8ClampedArray(n * 4)
   }
   for (const c of candidates) {
     const x0 = Math.min(Math.max(0, Math.round(c.cx - s / 2)), width - s)
     const y0 = Math.min(Math.max(0, Math.round(c.cy - s / 2)), height - s)
     for (let y = 0; y < s; y++) cropGray.set(gray.subarray((y0 + y) * width + x0, (y0 + y) * width + x0 + s), y * s)
-    const tryRead = async (g: Uint8Array) => {
-      const rgba = grayToRgba(g, cropRgba)
-      const res = await readBarcodes(new ImageData(rgba as Uint8ClampedArray<ArrayBuffer>, s, s), options)
-      return res.filter((r) => r.isValid)
-    }
+    const tryRead = (g: Uint8Array) => zx.readGray(g, s, s, options).filter((r) => r.isValid)
     const offset = (r: ReadResult): ReadResult => ({
       ...r,
       position: {
@@ -169,11 +179,11 @@ async function decodeCandidates(
         bottomLeft: { x: r.position.bottomLeft.x + x0, y: r.position.bottomLeft.y + y0 },
       },
     })
-    let ok = await tryRead(cropGray)
+    let ok = tryRead(cropGray)
     if (ok.length) return { results: ok.map(offset) }
     for (const variant of variants) {
       if (performance.now() > deadline) return null
-      ok = await tryRead(dilateDots(cropGray, s, s, variant, cropScratch))
+      ok = tryRead(dilateDots(cropGray, s, s, variant, cropScratch))
       if (ok.length) return { results: ok.map(offset), variant }
     }
   }
@@ -183,10 +193,11 @@ async function decodeCandidates(
 /** aux 裁切用的重用 buffer */
 let auxGray: Uint8Array | undefined
 let auxScratch: MorphScratch | undefined
-let auxRgba: Uint8ClampedArray | undefined
 
 async function handleDecode(req: Extract<WorkerRequest, { type: 'decode' }>) {
   try {
+    const zx = reader
+    if (!zx) throw new Error('decoder not initialised')
     const options: ReaderOptions = {
       formats: [...req.formats] as NonNullable<ReaderOptions['formats']>,
       tryHarder: req.tryHarder,
@@ -199,22 +210,24 @@ async function handleDecode(req: Extract<WorkerRequest, { type: 'decode' }>) {
       // 點陣模式下放寬候選數：PCB 上大量方形焊墊會搶走「第一個候選」
       maxNumberOfSymbols: req.dotted ? Math.max(req.maxSymbols, 4) : req.maxSymbols,
     }
+    // 一次請求內 options 只編碼一次（aux、主幀、每個變體、每個候選共用）
+    const enc = encodeReaderOptions(options)
     const t0 = performance.now()
 
     // 追蹤裁切（aux）先解：很小（~160²），原圖 + 帽濾波變體，命中就不碰主幀（主幀 bitmap 仍要 close）
     if (req.aux) {
-      const auxImage = toImageData(req.aux.source, auxSlot)
+      const auxImage = toRgba(req.aux.source, auxSlot)
       const n = auxImage.width * auxImage.height
-      auxGray = rgbaToGray(auxImage.data, auxGray && auxGray.length === n ? auxGray : undefined)
-      if (!auxScratch || auxScratch.a.length !== n) auxScratch = { a: new Uint8Array(n), b: new Uint8Array(n) }
-      const deadline = performance.now() + req.aux.maxMs
-      let hit = (await readBarcodes(auxImage, options)).filter((r) => r.isValid)
+      if (!auxGray || auxGray.length !== n) auxGray = new Uint8Array(n)
+      // 灰階在寫進 heap 的同一趟產生，變體直接用它
+      let hit = zx.readRgba(auxImage.data, auxImage.width, auxImage.height, enc, auxGray).filter((r) => r.isValid)
       let variant: DottedVariant | undefined
       if (!hit.length) {
+        if (!auxScratch || auxScratch.a.length !== n) auxScratch = { a: new Uint8Array(n), b: new Uint8Array(n) }
+        const deadline = performance.now() + req.aux.maxMs
         for (const v of req.aux.variants) {
           if (performance.now() > deadline) break
-          auxRgba = grayToRgba(dilateDots(auxGray, auxImage.width, auxImage.height, v, auxScratch), auxRgba && auxRgba.length === n * 4 ? auxRgba : undefined)
-          hit = (await readBarcodes(new ImageData(auxRgba as Uint8ClampedArray<ArrayBuffer>, auxImage.width, auxImage.height), options)).filter((r) => r.isValid)
+          hit = zx.readGray(dilateDots(auxGray, auxImage.width, auxImage.height, v, auxScratch), auxImage.width, auxImage.height, enc).filter((r) => r.isValid)
           if (hit.length) {
             variant = v
             break
@@ -231,25 +244,22 @@ async function handleDecode(req: Extract<WorkerRequest, { type: 'decode' }>) {
       }
     }
 
-    const image = toImageData(req.source)
-    let raw = await readBarcodes(image, options)
+    const image = toRgba(req.source)
+    const n = image.width * image.height
+    // 點陣 / 定位要用灰階：寫進 heap 時順便留一份；一般 QR / 1D 直接寫進 heap，不留
+    const needGray = !!(req.dotted?.length || req.locate)
+    if (needGray && (!grayBuf || grayBuf.length !== n)) grayBuf = new Uint8Array(n)
+    let raw = zx.readRgba(image.data, image.width, image.height, enc, needGray ? grayBuf : undefined)
     let dottedHit = false
-    let grayFresh = false
 
     // 點陣式（DPM）第二次嘗試：正常解不出時，膨脹圓點成方塊再解。
-    // 可能有多個變體（拍照模式一次傳全部）：灰階只轉一次，逐一膨脹 → 解，成功即停。
+    // 可能有多個變體（拍照模式一次傳全部）：逐一膨脹 → 解，成功即停。
     let dottedVariant: DottedVariant | undefined
     if (req.dotted?.length && !raw.some((r) => r.isValid)) {
-      const n = image.width * image.height
-      grayBuf = rgbaToGray(image.data, grayBuf && grayBuf.length === n ? grayBuf : undefined)
-      grayFresh = true
       if (!morphScratch || morphScratch.a.length !== n) morphScratch = { a: new Uint8Array(n), b: new Uint8Array(n) }
       for (const variant of req.dotted) {
         if (req.maxMs !== undefined && performance.now() - t0 > req.maxMs) break
-        const dilated = dilateDots(grayBuf, image.width, image.height, variant, morphScratch)
-        rgbaBuf = grayToRgba(dilated, rgbaBuf && rgbaBuf.length === n * 4 ? rgbaBuf : undefined)
-        // TS 5.9 的 ImageData 要求 ArrayBuffer-backed 陣列；我們的 buffer 就是，這裡只是型別收窄
-        const second = await readBarcodes(new ImageData(rgbaBuf as Uint8ClampedArray<ArrayBuffer>, image.width, image.height), options)
+        const second = zx.readGray(dilateDots(grayBuf!, image.width, image.height, variant, morphScratch), image.width, image.height, enc)
         if (second.some((r) => r.isValid)) {
           raw = second
           dottedHit = true
@@ -265,15 +275,14 @@ async function handleDecode(req: Extract<WorkerRequest, { type: 'decode' }>) {
     // 解析度夠（inPlace）就直接在這張影像上裁候選、多變體再解；否則交給主執行緒下一幀裁原尺寸。
     let candidates: DotCluster[] | undefined
     if (req.locate && raw.length === 0) {
-      const n = image.width * image.height
-      const gray = grayFresh && grayBuf ? grayBuf : (grayBuf = rgbaToGray(image.data, grayBuf && grayBuf.length === n ? grayBuf : undefined))
+      const gray = grayBuf!
       if (!morphScratch || morphScratch.a.length !== n) morphScratch = { a: new Uint8Array(n), b: new Uint8Array(n) }
       candidates = locateDotClusters(gray, image.width, image.height, req.locate, morphScratch)
       const inPlace = req.locate.inPlace
       if (inPlace && candidates.length) {
         // 2.4 × window（遠拍符號的假設大小）。實測放大到 160 反而掉命中（裁進更多板面結構）；近的碼主幀本來就解得出
         const side = Math.round(2.4 * req.locate.window)
-        const hit = await decodeCandidates(gray, image.width, image.height, candidates, side, inPlace.variants, options, performance.now() + inPlace.maxMs)
+        const hit = decodeCandidates(zx, gray, image.width, image.height, candidates, side, inPlace.variants, enc, performance.now() + inPlace.maxMs)
         if (hit) {
           raw = hit.results
           dottedHit = true
@@ -318,6 +327,8 @@ scope.onmessage = (event) => {
     case 'dispose':
       mainSlot.canvas = mainSlot.ctx = null
       auxSlot.canvas = auxSlot.ctx = null
+      reader?.dispose()
+      reader = null
       scope.close()
       break
   }

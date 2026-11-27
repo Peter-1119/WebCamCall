@@ -26,7 +26,11 @@ export interface DottedVariant {
   readonly hat?: number
 }
 
-/** RGBA → 灰階（BT.601 整數近似）。輸出可重用。 */
+/**
+ * RGBA → 灰階（BT.601 整數近似）。輸出可重用。
+ * 點陣前處理的所有調校（核階梯、帽濾波、定位門檻）都是在這組係數上量的，**不要改**；
+ * zxing 自己的係數略有不同（±1 灰階），Worker 會各寫一份（見 zxing-pixmap.ts 的 `readRgba`）。
+ */
 export function rgbaToGray(rgba: Uint8ClampedArray, out?: Uint8Array): Uint8Array {
   const n = rgba.length >> 2
   const g = out && out.length === n ? out : new Uint8Array(n)
@@ -56,6 +60,12 @@ export function grayToRgba(gray: Uint8Array, out?: Uint8ClampedArray): Uint8Clam
  * 就地修改 `gray`。
  */
 export function stretchContrast(gray: Uint8Array, cutoff = 0.02): Uint8Array {
+  return stretchInto(gray, gray, cutoff)
+}
+
+/** {@link stretchContrast} 的「讀 `src`、寫 `dst`」版本：複製與拉伸合成一趟。`dst` 可以就是 `src`。 */
+function stretchInto(src: Uint8Array, dst: Uint8Array, cutoff = 0.02): Uint8Array {
+  const gray = src
   const hist = new Uint32Array(256)
   for (let i = 0; i < gray.length; i++) hist[gray[i]!]!++
   const target = gray.length * cutoff
@@ -65,69 +75,158 @@ export function stretchContrast(gray: Uint8Array, cutoff = 0.02): Uint8Array {
   let hi = 255
   acc = 0
   while (hi > lo && acc + hist[hi]! < target) acc += hist[hi--]!
-  if (hi - lo < 16) return gray // 幾乎單色或已經滿幅，不動
+  if (hi - lo < 16) {
+    // 幾乎單色或已經滿幅，不動
+    if (dst !== src) dst.set(src)
+    return dst
+  }
   const lut = new Uint8Array(256)
   const scale = 255 / (hi - lo)
   for (let v = 0; v < 256; v++) lut[v] = v <= lo ? 0 : v >= hi ? 255 : Math.round((v - lo) * scale)
-  for (let i = 0; i < gray.length; i++) gray[i] = lut[gray[i]!]!
-  return gray
+  for (let i = 0; i < gray.length; i++) dst[i] = lut[gray[i]!]!
+  return dst
 }
 
-/**
- * 水平方向的一維 min / max 濾波（每列獨立）。
- * van Herk / Gil-Werman 演算法：每個元素 ~3 次比較，**與核大小無關**（naive 是 O(k)）。
- * 內迴圈以 k 為區塊展開，避免逐元素取模與分支。邊界用最近像素補（clamp）。
- */
-function filterHorizontal(
-  src: Uint8Array,
-  dst: Uint8Array,
-  width: number,
-  height: number,
-  radius: number,
-  useMin: boolean,
-  g: Uint8Array,
-  h: Uint8Array,
-): void {
+// ---- 一維 min / max 濾波 ---------------------------------------------------
+//
+// 視窗 [i − r, i + r]，邊界 clamp（只取影像內的像素）。依半徑分派：
+// - r ≤ 2（核 3 / 5，實測命中最多的核；點密度定位的帽濾波也是 r = 2）：直接比較，展開成固定次數
+//   水平 640×1138：van Herk 4.0 ms → 1.4–1.9 ms
+// - 垂直、r ≤ 3、寬度是 4 的倍數：32-bit SWAR，一次比 4 個像素，逐列連續存取（3.1 ms → 0.9–2.5 ms）
+// - 其他：van Herk / Gil-Werman（每像素 ~3 次比較，與核大小無關）
+// min / max 分開寫成不同函式，讓 JIT 保持單型。
+
+/** 小半徑以外的水平濾波：van Herk。`g` / `h` 至少 width 長。 */
+function vanHerkH(src: Uint8Array, dst: Uint8Array, width: number, height: number, radius: number, useMin: boolean, g: Uint8Array, h: Uint8Array): void {
   const k = radius * 2 + 1
+  // 最後一個區塊的起點：右邊界的視窗若起點也在這個區塊，h[i-r] 本身就剛好到 width-1
+  const lastBlock = Math.floor((width - 1) / k) * k
   for (let y = 0; y < height; y++) {
     const base = y * width
-    // g：每個 k 區塊內的前綴極值
     for (let b = 0; b < width; b += k) {
       const end = b + k < width ? b + k : width
       let p = src[base + b]!
       g[b] = p
       if (useMin) for (let i = b + 1; i < end; i++) { const v = src[base + i]!; p = v < p ? v : p; g[i] = p }
       else for (let i = b + 1; i < end; i++) { const v = src[base + i]!; p = v > p ? v : p; g[i] = p }
-    }
-    // h：每個 k 區塊內的後綴極值
-    for (let b = 0; b < width; b += k) {
-      const end = b + k < width ? b + k : width
-      let p = src[base + end - 1]!
+      p = src[base + end - 1]!
       h[end - 1] = p
       if (useMin) for (let i = end - 2; i >= b; i--) { const v = src[base + i]!; p = v < p ? v : p; h[i] = p }
       else for (let i = end - 2; i >= b; i--) { const v = src[base + i]!; p = v > p ? v : p; h[i] = p }
     }
-    // 視窗 [i-r, i+r] 的極值 = op(h[i-r], g[i+r])，邊界 clamp
-    if (useMin) for (let i = 0; i < width; i++) { const a = h[i - radius < 0 ? 0 : i - radius]!; const c = g[i + radius >= width ? width - 1 : i + radius]!; dst[base + i] = a < c ? a : c }
-    else for (let i = 0; i < width; i++) { const a = h[i - radius < 0 ? 0 : i - radius]!; const c = g[i + radius >= width ? width - 1 : i + radius]!; dst[base + i] = a > c ? a : c }
+    for (let i = 0; i < width; i++) {
+      const lo = i - radius
+      const hi = i + radius
+      let v: number
+      if (lo < 0) v = g[hi < width ? hi : width - 1]! // 左邊界：視窗從 0 開始，落在第一個區塊內，前綴極值就是答案
+      else if (hi >= width) {
+        const a = h[lo]!
+        if (lo >= lastBlock) v = a
+        else { const c = g[width - 1]!; v = useMin ? (a < c ? a : c) : a > c ? a : c }
+      } else {
+        const a = h[lo]!
+        const c = g[hi]!
+        v = useMin ? (a < c ? a : c) : a > c ? a : c
+      }
+      dst[base + i] = v
+    }
   }
 }
 
+/** 邊界像素（視窗被 clamp 的部分）：直接掃。 */
+function edgeH(src: Uint8Array, dst: Uint8Array, base: number, width: number, x: number, radius: number, useMin: boolean): void {
+  const lo = x - radius < 0 ? 0 : x - radius
+  const hi = x + radius >= width ? width - 1 : x + radius
+  let m = src[base + lo]!
+  if (useMin) for (let i = lo + 1; i <= hi; i++) { const v = src[base + i]!; if (v < m) m = v }
+  else for (let i = lo + 1; i <= hi; i++) { const v = src[base + i]!; if (v > m) m = v }
+  dst[base + x] = m
+}
+
+function minH1(src: Uint8Array, dst: Uint8Array, width: number, height: number): void {
+  for (let y = 0; y < height; y++) {
+    const b = y * width
+    edgeH(src, dst, b, width, 0, 1, true)
+    for (let x = 1; x < width - 1; x++) {
+      const i = b + x
+      let m = src[i - 1]!
+      let v = src[i]!
+      if (v < m) m = v
+      v = src[i + 1]!
+      if (v < m) m = v
+      dst[i] = m
+    }
+    if (width > 1) edgeH(src, dst, b, width, width - 1, 1, true)
+  }
+}
+function maxH1(src: Uint8Array, dst: Uint8Array, width: number, height: number): void {
+  for (let y = 0; y < height; y++) {
+    const b = y * width
+    edgeH(src, dst, b, width, 0, 1, false)
+    for (let x = 1; x < width - 1; x++) {
+      const i = b + x
+      let m = src[i - 1]!
+      let v = src[i]!
+      if (v > m) m = v
+      v = src[i + 1]!
+      if (v > m) m = v
+      dst[i] = m
+    }
+    if (width > 1) edgeH(src, dst, b, width, width - 1, 1, false)
+  }
+}
+function minH2(src: Uint8Array, dst: Uint8Array, width: number, height: number): void {
+  for (let y = 0; y < height; y++) {
+    const b = y * width
+    for (let x = 0; x < 2 && x < width; x++) edgeH(src, dst, b, width, x, 2, true)
+    for (let x = 2; x < width - 2; x++) {
+      const i = b + x
+      let m = src[i - 2]!
+      let v = src[i - 1]!
+      if (v < m) m = v
+      v = src[i]!
+      if (v < m) m = v
+      v = src[i + 1]!
+      if (v < m) m = v
+      v = src[i + 2]!
+      if (v < m) m = v
+      dst[i] = m
+    }
+    for (let x = Math.max(2, width - 2); x < width; x++) edgeH(src, dst, b, width, x, 2, true)
+  }
+}
+function maxH2(src: Uint8Array, dst: Uint8Array, width: number, height: number): void {
+  for (let y = 0; y < height; y++) {
+    const b = y * width
+    for (let x = 0; x < 2 && x < width; x++) edgeH(src, dst, b, width, x, 2, false)
+    for (let x = 2; x < width - 2; x++) {
+      const i = b + x
+      let m = src[i - 2]!
+      let v = src[i - 1]!
+      if (v > m) m = v
+      v = src[i]!
+      if (v > m) m = v
+      v = src[i + 1]!
+      if (v > m) m = v
+      v = src[i + 2]!
+      if (v > m) m = v
+      dst[i] = m
+    }
+    for (let x = Math.max(2, width - 2); x < width; x++) edgeH(src, dst, b, width, x, 2, false)
+  }
+}
+
+function filterHorizontal(src: Uint8Array, dst: Uint8Array, width: number, height: number, radius: number, useMin: boolean, s: MorphScratch): void {
+  if (radius === 1) return useMin ? minH1(src, dst, width, height) : maxH1(src, dst, width, height)
+  if (radius === 2) return useMin ? minH2(src, dst, width, height) : maxH2(src, dst, width, height)
+  vanHerkH(src, dst, width, height, radius, useMin, s.g!, s.h!)
+}
+
 /**
- * 垂直方向的 van Herk 濾波，但**逐列掃描**：每一列同時推進所有欄的前綴 / 後綴極值，
- * 記憶體存取連續。用 stride 走欄的版本每個像素都 cache miss，640×1138 要 14 ms/pass，
- * 這個版本 ~3 ms。`g`/`h` 需要整張影像大小。
+ * 垂直 van Herk，**逐列掃描**：每一列同時推進所有欄的前綴 / 後綴極值，記憶體存取連續
+ * （用 stride 走欄的版本每個像素都 cache miss，640×1138 要 14 ms/pass）。`g`/`h` 需要整張影像大小。
  */
-function filterVertical(
-  src: Uint8Array,
-  dst: Uint8Array,
-  width: number,
-  height: number,
-  radius: number,
-  useMin: boolean,
-  g: Uint8Array,
-  h: Uint8Array,
-): void {
+function vanHerkV(src: Uint8Array, dst: Uint8Array, width: number, height: number, radius: number, useMin: boolean, g: Uint8Array, h: Uint8Array): void {
   const k = radius * 2 + 1
   for (let y = 0; y < height; y++) {
     const row = y * width
@@ -147,21 +246,65 @@ function filterVertical(
       else for (let x = 0; x < width; x++) { const v = src[row + x]!; const p = h[next + x]!; h[row + x] = v > p ? v : p }
     }
   }
+  const lastBlock = Math.floor((height - 1) / k) * k
   for (let y = 0; y < height; y++) {
-    const lo = (y - radius < 0 ? 0 : y - radius) * width
-    const hi = (y + radius >= height ? height - 1 : y + radius) * width
     const row = y * width
-    if (useMin) for (let x = 0; x < width; x++) { const a = h[lo + x]!; const b = g[hi + x]!; dst[row + x] = a < b ? a : b }
-    else for (let x = 0; x < width; x++) { const a = h[lo + x]!; const b = g[hi + x]!; dst[row + x] = a > b ? a : b }
+    const lo = y - radius
+    const hi = y + radius
+    if (lo < 0) {
+      // 上邊界：前綴極值（第一個區塊內）
+      dst.set(g.subarray((hi < height ? hi : height - 1) * width, (hi < height ? hi : height - 1) * width + width), row)
+      continue
+    }
+    if (hi >= height && lo >= lastBlock) {
+      dst.set(h.subarray(lo * width, lo * width + width), row)
+      continue
+    }
+    const a0 = lo * width
+    const b0 = (hi < height ? hi : height - 1) * width
+    if (useMin) for (let x = 0; x < width; x++) { const a = h[a0 + x]!; const b = g[b0 + x]!; dst[row + x] = a < b ? a : b }
+    else for (let x = 0; x < width; x++) { const a = h[a0 + x]!; const b = g[b0 + x]!; dst[row + x] = a > b ? a : b }
   }
 }
 
-function horizontal(src: Uint8Array, dst: Uint8Array, width: number, height: number, radius: number, useMin: boolean, s: MorphScratch): void {
-  filterHorizontal(src, dst, width, height, radius, useMin, s.g!, s.h!)
+const HI = 0x80808080 | 0
+const LO = 0x7f7f7f7f
+/** 每個 byte：a ≥ b（無號）→ 0xff，否則 0x00。 */
+function geMask(a: number, b: number): number {
+  const t = (a | HI) - (b & LO) // 低 7 位元相減，每個 byte 都不會跨 byte 借位
+  const ge = ((a & ~b) | (~(a ^ b) & t)) & HI
+  return Math.imul(ge >>> 7, 0xff)
 }
-function vertical(src: Uint8Array, dst: Uint8Array, width: number, height: number, radius: number, useMin: boolean, s: MorphScratch): void {
-  filterVertical(src, dst, width, height, radius, useMin, s.g!, s.h!)
+
+/** 垂直、小半徑、寬度 4 的倍數：每個輸出列 = 2r+1 個輸入列逐 byte 取極值，一次 4 像素。 */
+function swarV(src: Uint8Array, dst: Uint8Array, width: number, height: number, radius: number, useMin: boolean): void {
+  const s32 = new Uint32Array(src.buffer, src.byteOffset, (width * height) >> 2)
+  const d32 = new Uint32Array(dst.buffer, dst.byteOffset, (width * height) >> 2)
+  const w4 = width >> 2
+  for (let y = 0; y < height; y++) {
+    const lo = y - radius < 0 ? 0 : y - radius
+    const hi = y + radius >= height ? height - 1 : y + radius
+    const o = y * w4
+    d32.set(s32.subarray(lo * w4, lo * w4 + w4), o)
+    for (let yy = lo + 1; yy <= hi; yy++) {
+      const r = yy * w4
+      if (useMin) for (let x = 0; x < w4; x++) { const a = d32[o + x]!; const b = s32[r + x]!; const m = geMask(a, b); d32[o + x] = (b & m) | (a & ~m) }
+      else for (let x = 0; x < w4; x++) { const a = d32[o + x]!; const b = s32[r + x]!; const m = geMask(a, b); d32[o + x] = (a & m) | (b & ~m) }
+    }
+  }
 }
+
+function filterVertical(src: Uint8Array, dst: Uint8Array, width: number, height: number, radius: number, useMin: boolean, s: MorphScratch): void {
+  // src / dst 不能是同一塊（swarV 逐列覆寫 dst）；呼叫端都是 a↔b↔c 交替
+  if (radius <= 3 && (width & 3) === 0 && (src.byteOffset & 3) === 0 && (dst.byteOffset & 3) === 0) return swarV(src, dst, width, height, radius, useMin)
+  vanHerkV(src, dst, width, height, radius, useMin, s.g!, s.h!)
+}
+
+const horizontal = filterHorizontal
+const vertical = filterVertical
+
+/** @internal 測試用：直接呼叫各實作與參考版。 */
+export const __filters = { filterHorizontal, filterVertical, vanHerkH, vanHerkV }
 
 /** 可重用的工作 buffer；`g`/`h` 是一維濾波的暫存，長度 ≥ width × height（垂直濾波逐列掃描需要整張）。 */
 export interface MorphScratch {
@@ -206,16 +349,18 @@ export function hatFilter(
   horizontal(s.c, s.b, width, height, radius, dark, s)
   vertical(s.b, s.c, width, height, radius, dark, s)
   let max = 1
-  for (let i = 0; i < n; i++) {
-    const d = dark ? s.c[i]! - gray[i]! : gray[i]! - s.c[i]!
-    s.b[i] = d
-    if (d > max) max = d
-  }
+  const c = s.c
+  const b = s.b
+  if (dark) for (let i = 0; i < n; i++) { const d = c[i]! - gray[i]!; b[i] = d; if (d > max) max = d }
+  else for (let i = 0; i < n; i++) { const d = gray[i]! - c[i]!; b[i] = d; if (d > max) max = d }
+  // 正規化查表（每像素一次浮點乘法 + round → 一次查表）
+  const lut = new Uint8Array(256)
   const scale = 255 / max
-  for (let i = 0; i < n; i++) {
-    const v = Math.round(s.b[i]! * scale)
-    gray[i] = dark ? 255 - v : v
+  for (let d = 0; d <= max; d++) {
+    const v = Math.round(d * scale)
+    lut[d] = dark ? 255 - v : v
   }
+  for (let i = 0; i < n; i++) gray[i] = lut[b[i]!]!
   return gray
 }
 
@@ -236,9 +381,11 @@ export function dilateDots(
   const useMin = variant.polarity === 'dark'
   ensureScratch(s, n)
   // 先去背景（帽濾波，選用）或拉對比（複製一份，不動輸入），再膨脹
-  s.a.set(gray)
-  if (variant.hat) hatFilter(s.a, width, height, variant.hat, variant.polarity, s)
-  stretchContrast(s.a)
+  if (variant.hat) {
+    s.a.set(gray)
+    hatFilter(s.a, width, height, variant.hat, variant.polarity, s)
+    stretchContrast(s.a)
+  } else stretchInto(gray, s.a) // 複製 + 拉伸一趟完成
   // 水平（a → b），垂直（b → a）
   horizontal(s.a, s.b, width, height, radius, useMin, s)
   vertical(s.b, s.a, width, height, radius, useMin, s)
