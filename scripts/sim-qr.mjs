@@ -2,7 +2,7 @@
 // ScaleController（階梯 / 候選放大 / 放大級）+ ColorCycler（灰階輪替）+ 與 wasm-worker.ts 相同的 zxing 選項。
 // 量每個場景：命中幀數、首次命中幀、「連續 2 幀」確認（= debounceFrames 2 後真的會發 decoded）。
 //
-// 用法：node scripts/sim-qr.mjs [--photos <png...> | --photos-dir <dir>] [--synthetic] [--frames 30]
+// 用法：node scripts/sim-qr.mjs [--photos <png...> | --photos-dir <dir> | --sequence <framesDir>] [--synthetic] [--frames 30]
 //       [--color auto|luminance|max] [--upscale 0|2|3] [--roi x,y,w,h] [--verbose]
 // 照片會先縮到 1080 寬（= iPad 後鏡頭 1080p 串流）當成「相機幀」。改 scanner.ts 的流程要同步改這裡。
 import { readdirSync, readFileSync } from 'node:fs'
@@ -87,25 +87,75 @@ function cropResize(img, crop, tw, th) {
   }
   return out
 }
-/** 與 zxing-pixmap.ts 相同的兩種灰階，展開成 RGBA 灰（readBarcodes 會轉回同一個值）。 */
-function toGrayRgba(rgba, mode) {
+/**
+ * 灰階，展開成 RGBA 灰（readBarcodes 會轉回同一個值）。`luminance` / `max` 與 zxing-pixmap.ts 相同；
+ * 其餘是實驗模式（--max-as <mode> 讓 ColorCycler 的 'max' 改用它）：
+ * - `lumcomp`：亮度 + 低頻色彩補償 = Y + maxfilter_r(max(R,G,B) − Y)。細節全來自 Y（不受 4:2:0 影響），
+ *   補償只取色彩的低頻，讓彩色底（青 / 黃）跟白底一樣亮
+ */
+const COMP_R = Number(opt('comp-r', '4'))
+function toGrayRgba(rgba, mode, w, h) {
   const n = rgba.length >> 2
   const o = new Uint8ClampedArray(rgba.length)
+  if (mode === 'lumcomp') {
+    const y = new Float32Array(n), d = new Float32Array(n)
+    for (let i = 0, j = 0; i < n; i++, j += 4) {
+      const r = rgba[j], g = rgba[j + 1], b = rgba[j + 2]
+      y[i] = (306 * r + 601 * g + 117 * b + 512) / 1024
+      d[i] = Math.max(r, g, b) - y[i]
+    }
+    // 可分離 max 濾波（naive，實驗用）
+    const t = new Float32Array(n), R = COMP_R
+    for (let yy = 0; yy < h; yy++) for (let x = 0; x < w; x++) { let m = 0; for (let k = Math.max(0, x - R); k <= Math.min(w - 1, x + R); k++) m = Math.max(m, d[yy * w + k]); t[yy * w + x] = m }
+    for (let yy = 0; yy < h; yy++) for (let x = 0; x < w; x++) { let m = 0; for (let k = Math.max(0, yy - R); k <= Math.min(h - 1, yy + R); k++) m = Math.max(m, t[k * w + x]); const v = y[yy * w + x] + m; const j = (yy * w + x) * 4; o[j] = o[j + 1] = o[j + 2] = v; o[j + 3] = 255 }
+    return o
+  }
   for (let i = 0, j = 0; i < n; i++, j += 4) {
     const r = rgba[j], g = rgba[j + 1], b = rgba[j + 2]
-    const v = mode === 'max' ? Math.max(r, g, b) : (306 * r + 601 * g + 117 * b + 512) >> 10
+    const v = mode === 'max' ? Math.max(r, g, b) : mode === 'b' ? b : mode === 'g' ? g : (306 * r + 601 * g + 117 * b + 512) >> 10
     o[j] = o[j + 1] = o[j + 2] = v
     o[j + 3] = 255
   }
   return o
 }
 
+/**
+ * 模擬 MediaStream / 相機的 YUV 4:2:0：RGB → Y（全解析度）+ Cb/Cr（2×2 平均）→ RGB（BT.601 full range）。
+ * 每個 MediaStreamTrack 的幀都是這樣（iPad 相機原生 NV12），色彩只有一半解析度。
+ */
+function yuv420(img) {
+  const { data, width: W, height: H } = img
+  const out = new Uint8ClampedArray(data.length)
+  const Y = new Float32Array(W * H), Cb = new Float32Array(W * H), Cr = new Float32Array(W * H)
+  for (let i = 0, j = 0; i < W * H; i++, j += 4) {
+    const r = data[j], g = data[j + 1], b = data[j + 2]
+    Y[i] = 0.299 * r + 0.587 * g + 0.114 * b
+    Cb[i] = -0.168736 * r - 0.331264 * g + 0.5 * b
+    Cr[i] = 0.5 * r - 0.418688 * g - 0.081312 * b
+  }
+  for (let y = 0; y < H; y += 2) for (let x = 0; x < W; x += 2) {
+    const idx = [y * W + x, y * W + Math.min(W - 1, x + 1), Math.min(H - 1, y + 1) * W + x, Math.min(H - 1, y + 1) * W + Math.min(W - 1, x + 1)]
+    const cb = (Cb[idx[0]] + Cb[idx[1]] + Cb[idx[2]] + Cb[idx[3]]) / 4, cr = (Cr[idx[0]] + Cr[idx[1]] + Cr[idx[2]] + Cr[idx[3]]) / 4
+    for (const i of new Set(idx)) {
+      const j = i * 4
+      out[j] = Y[i] + 1.402 * cr
+      out[j + 1] = Y[i] - 0.344136 * cb - 0.714136 * cr
+      out[j + 2] = Y[i] + 1.772 * cb
+      out[j + 3] = 255
+    }
+  }
+  return { ...img, data: out }
+}
+const useYuv = args.includes('--yuv420')
+const maxAs = opt('max-as', 'max')
+
 // ---------- 場景 ----------
 function toCameraFrame(img) {
-  if (img.width <= 1080) return img
+  if (img.width <= 1080) return useYuv ? yuv420(img) : img
   const tw = 1080
   const th = Math.round((img.height * tw) / img.width)
-  return { data: cropResize(img, { x: 0, y: 0, width: img.width, height: img.height }, tw, th), width: tw, height: th }
+  const f = { data: cropResize(img, { x: 0, y: 0, width: img.width, height: img.height }, tw, th), width: tw, height: th }
+  return useYuv ? yuv420(f) : f
 }
 let seed = 7
 const rnd = () => ((seed = (seed * 1103515245 + 12345) >>> 0) / 2 ** 32)
@@ -144,6 +194,12 @@ const scenes = []
 for (const p of list('photos')) scenes.push({ name: p.split(/[\\/]/).pop(), img: toCameraFrame(loadPng(p)) })
 const pd = opt('photos-dir', null)
 if (pd) for (const f of readdirSync(pd).filter((x) => x.toLowerCase().endsWith('.png')).sort()) scenes.push({ name: f, img: toCameraFrame(loadPng(join(pd, f))) })
+// 連續幀（影片抽幀）：一個場景、狀態延續，每 tick 讀下一張（逐張載入，不全放記憶體）
+const seqDir = opt('sequence', null)
+if (seqDir) {
+  const files = readdirSync(seqDir).filter((x) => x.toLowerCase().endsWith('.png')).sort().map((f) => join(seqDir, f))
+  scenes.push({ name: `sequence(${files.length})`, files })
+}
 if (args.includes('--synthetic')) {
   const WHITE = [235, 235, 230], WOOD = [200, 170, 120], YELLOW = [228, 196, 19]
   const combos = [
@@ -165,13 +221,19 @@ const zx = (tryHarder) => ({ formats: ['QRCode'], tryHarder, tryRotate: true, tr
 const totals = { scenes: 0, anyHit: 0, confirmed: 0, hitFrames: 0, ms: 0, frames: 0, firstSum: 0 }
 const rows = []
 for (const sc of scenes) {
-  const { img } = sc
+  const nFrames = sc.files ? sc.files.length : FRAMES
+  let img = sc.img ?? toCameraFrame(loadPng(sc.files[0]))
   const size = { width: img.width, height: img.height }
-  const scale = createScaleController(decodeScale, roi, 0)
+  let gap = 0, maxGap = 0, confirms = 0, timeline = ''
+  // --no-skip：模擬混掃（QR + DM）的點陣模式階梯——不跳過重複級距（scanner.ts makeScale）
+  // --mixed：模擬混掃（QR + DM）的階梯（scanner.ts makeScale）——不跳過重複級距、放大級只停 2 幀
+  const mixedMode = args.includes('--mixed') || args.includes('--no-skip')
+  const scale = createScaleController(decodeScale, roi, mixedMode ? { skipSameWidth: false, upDwellFrames: Number(opt('up-dwell', '2')) } : {})
   const color = createColorCycler(() => colorMode)
   let hits = 0, first = -1, confirmedAt = -1, prevText = null
   const levels = {}
-  for (let fi = 0; fi < FRAMES; fi++) {
+  for (let fi = 0; fi < nFrames; fi++) {
+    if (sc.files && fi > 0) img = toCameraFrame(loadPng(sc.files[fi]))
     const plan = scale.plan(size)
     // 與 scanner.ts 相同：候選放大幀沿用找到候選那一幀的灰階
     const gray = plan.level === 'zoom' ? color.current : color.next()
@@ -179,12 +241,12 @@ for (const sc of scenes) {
     const tw = Math.max(1, Math.round(plan.crop.width * s)), th = Math.max(1, Math.round(plan.crop.height * s))
     const t0 = performance.now()
     const rgba = cropResize(img, plan.crop, tw, th)
-    const res = await readBarcodes({ data: toGrayRgba(rgba, gray), width: tw, height: th }, zx(plan.level !== 'base'))
+    const res = await readBarcodes({ data: toGrayRgba(rgba, gray === 'max' ? maxAs : gray, tw, th), width: tw, height: th }, zx(plan.level !== 'base'))
     totals.ms += performance.now() - t0
     totals.frames++
     const sx = tw / plan.crop.width
     const quad = (r) => [r.position.topLeft, r.position.topRight, r.position.bottomRight, r.position.bottomLeft].map((p) => ({ x: plan.crop.x + p.x / sx, y: plan.crop.y + p.y / sx }))
-    const ok = res.filter((r) => r.isValid && (!sc.img.expect || r.text === sc.img.expect))
+    const ok = res.filter((r) => r.isValid && (!img.expect || r.text === img.expect))
     const loc = res.filter((r) => !r.isValid)
     if (process.env.TRACE && sc.name.startsWith(process.env.TRACE)) console.log(fi, plan.level, gray, 'ok', ok.length, 'loc', loc.length, 'all', res.map((r) => r.isValid + ':' + r.text).join(','))
     color.report(gray, ok.length > 0)
@@ -199,6 +261,10 @@ for (const sc of scenes) {
       levels[lv] = (levels[lv] ?? 0) + 1
     }
     if (text && text === prevText && confirmedAt < 0) confirmedAt = fi
+    if (text && text === prevText) confirms++
+    gap = text ? 0 : gap + 1
+    maxGap = Math.max(maxGap, gap)
+    timeline += ok.length ? '█' : loc.length ? '░' : '·'
     prevText = text
   }
   totals.scenes++
@@ -206,7 +272,11 @@ for (const sc of scenes) {
   if (confirmedAt >= 0) totals.confirmed++
   totals.hitFrames += hits
   if (confirmedAt >= 0) totals.firstSum += confirmedAt
-  rows.push(`${sc.name.padEnd(26)} hits ${String(hits).padStart(2)}/${FRAMES}  first ${first < 0 ? '  -' : String(first).padStart(3)}  confirmed ${confirmedAt < 0 ? '  -' : String(confirmedAt).padStart(3)}  ${JSON.stringify(levels)}`)
+  if (sc.files) {
+    rows.push(`${sc.name}: 命中幀 ${hits}/${nFrames} (${((hits / nFrames) * 100).toFixed(1)}%)  首次 ${first}  首次確認 ${confirmedAt}  連續2幀確認次數 ${confirms}  最長空窗 ${maxGap} 幀 (${(maxGap / 15).toFixed(1)} s)  ${JSON.stringify(levels)}`)
+    for (let i = 0; i < timeline.length; i += 100) rows.push('  ' + timeline.slice(i, i + 100))
+  }
+  rows.push(`${sc.name.padEnd(26)} hits ${String(hits).padStart(2)}/${nFrames}  first ${first < 0 ? '  -' : String(first).padStart(3)}  confirmed ${confirmedAt < 0 ? '  -' : String(confirmedAt).padStart(3)}  ${JSON.stringify(levels)}`)
 }
 if (verbose) console.log(rows.join('\n'))
 console.log(

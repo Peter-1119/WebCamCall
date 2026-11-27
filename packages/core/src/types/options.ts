@@ -83,7 +83,10 @@ export interface DecodeScaleOptions {
   readonly zoomToCandidate?: boolean
   /**
    * 放大倍數，預設 `3`（`0` / `1` = 關閉）。開啟時階梯最後多一級：ROI 中央 `1/upscale` 的區塊放大後解碼；
-   * 候選放大的裁切也放大這個倍數。**點陣 DM 模式（`dotted`）不開**——膨脹核與成本依原尺寸調校。
+   * 候選放大的裁切也放大這個倍數。
+   * - **只有 `data_matrix`**（點陣模式）：不開——膨脹核與成本依原尺寸調校。
+   * - **混掃**（`data_matrix` + QR / 1D）：開，但放大級只停 2 幀（讓出時間給 DM）；候選依 zxing 判斷的格式分流
+   *   （QR / 1D 放大、DM 原尺寸 + 點陣變體）。混掃時兩種格式都比單一格式差，見 GUIDE §10。
    * 與實際輸出寬度相同的級距會被跳過（1080 寬的幀上 1280 = 全解析度），所以放大級不會讓一輪變長。
    * 合成測試：每模組 1.75 → 1.25 px（銳利）、2.5 → 2 px（輕微模糊）即可解。
    * 放大的平滑品質依瀏覽器 `imageSmoothingQuality` 實作而定，**需實機驗證**。
@@ -146,6 +149,9 @@ export interface ScannerOptions {
    * zxing 會「定位得到但解不出」；開啟後每幀多做一次形態學膨脹再解碼（約 +5–10 ms）。
    *
    * 預設 `'auto'`：`formats` 含 `data_matrix` 時開啟。實測 PCB 金面鑽孔 DM：關閉 0/3 解出，開啟 3/3。
+   *
+   * **混掃注意**：`formats` 同時有 QR / 1D 與 `data_matrix` 時，每幀時間分給兩套流程，兩邊都比單一格式差
+   * （實測 DM 影片 69 → 54 幀、QR 照片 11 → 8 張）。場景固定就只給一種，或用 `updateOptions({ formats })` 熱切換。
    */
   readonly dotted?: boolean | 'auto'
   /**

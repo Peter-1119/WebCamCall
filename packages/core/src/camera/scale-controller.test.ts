@@ -112,9 +112,43 @@ describe('scale controller', () => {
     const za = a.plan(image)
     expect(za.level).toBe('zoom')
     expect(za.targetWidth).toBe(450) // 150 × 3
-    const b = createScaleController({ ...opts, upscale: 3 }, null, 10, false)
+    const b = createScaleController({ ...opts, upscale: 3 }, null, { trackFrames: 10, zoomUpscale: false })
     b.report('located', image, quad)
     expect(b.plan(image).targetWidth).toBe(0)
+  })
+
+  it('混掃：每個候選各自決定要不要放大（QR 放大、DM 原尺寸），解出後繼續放大時沿用', () => {
+    const quad = rectToQuad({ x: 900, y: 500, width: 100, height: 100 })
+    // 點陣模式的建構方式：預設不放大
+    const sc = createScaleController({ ...opts, upscale: 3 }, null, { trackFrames: 10, zoomUpscale: false, skipSameWidth: false })
+    sc.report('located', image, quad, undefined, false, true) // QR 候選
+    const z1 = sc.plan(image)
+    expect(z1.targetWidth).toBe(450)
+    sc.report('decoded', image, quad) // 放大幀解出 → 繼續放大，且沿用「要放大」
+    expect(sc.plan(image).targetWidth).toBe(450)
+    sc.report('none', image)
+    sc.plan(image) // 回到整幀
+    sc.report('located', image, quad, undefined, false, false) // DM 候選
+    expect(sc.plan(image).targetWidth).toBe(0)
+    sc.report('none', image, undefined, [{ x: 100, y: 100, width: 80, height: 80 }]) // 點密度候選一律原尺寸
+    expect(sc.plan(image).targetWidth).toBe(0)
+  })
+
+  it('upDwellFrames：放大級只停 N 幀就往下（混掃縮短，避免吃掉 DM 的發現幀）', () => {
+    const narrow = { width: 1080, height: 1920 }
+    const sc = createScaleController({ ...opts, upscale: 3 }, null, { upDwellFrames: 1 })
+    const levels: (string | number)[] = []
+    for (let i = 0; i < 11; i++) {
+      levels.push(sc.plan(narrow).level)
+      sc.report('none', narrow)
+    }
+    expect(levels).toEqual(['base', 'base', 'base', 1, 1, 1, 2, 2, 2, 'up', 'base'])
+  })
+
+  it('相容 0.2.x：第三個參數傳數字 = trackFrames', () => {
+    const sc = createScaleController(opts, null, 2)
+    sc.report('decoded', image, rectToQuad({ x: 900, y: 500, width: 100, height: 100 }))
+    expect(sc.tracking).toBe(true)
   })
 
   it('upscale 0：沒有放大級，候選裁切原尺寸', () => {
@@ -183,7 +217,7 @@ describe('scale controller', () => {
   })
 
   it('tracking: after a hit every plan carries an aux crop around it until N aux misses', () => {
-    const sc = createScaleController(opts, null, 2)
+    const sc = createScaleController(opts, null, { trackFrames: 2 })
     expect(sc.plan(image).aux).toBeUndefined()
     sc.report('decoded', image, rectToQuad({ x: 900, y: 500, width: 60, height: 60 }))
     const p = sc.plan(image)
@@ -210,7 +244,7 @@ describe('scale controller', () => {
   })
 
   it('aux crop is clamped inside the roi', () => {
-    const sc = createScaleController(opts, { x: 0.5, y: 0.5, width: 0.5, height: 0.5 }, 5)
+    const sc = createScaleController(opts, { x: 0.5, y: 0.5, width: 0.5, height: 0.5 }, { trackFrames: 5 })
     sc.report('located', image, rectToQuad({ x: 1880, y: 1040, width: 30, height: 30 }))
     const aux = sc.plan(image).aux!
     expect(aux.crop.x + aux.crop.width).toBeLessThanOrEqual(1920)

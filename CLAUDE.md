@@ -71,7 +71,9 @@ packages/
   **升級 zxing-wasm 要重跑 `zxing-pixmap.integration.test.ts`**。點陣前處理的灰階必須維持 `rgbaToGray` 的係數
   （77/150/29 >> 8），改成 zxing 的係數（差 ±1 灰階）會讓 sim-live 掉 ~6 幀——調校都是在舊係數上量的。
 - **彩色標籤 QR**：`colorMode: 'auto'`（亮度 / max(R,G,B) 逐幀交替、解出鎖定）+ `decodeScale.upscale: 3`（ROI 中央放大級、
-  候選裁切放大）。點陣模式三者都不開，也不跳過重複級距（跳過會讓 DM 影片 70 → 51）。QR 流程改動用
+  候選裁切放大）。純 DM 模式不開放大、也不跳過重複級距（跳過會讓 DM 影片 70 → 51）。
+  **混掃**（DM + QR/1D）：放大級開但只停 2 幀（停 5 幀 DM 52 → 42）、候選依 `locatedFormats` 分流（QR 放大 / DM 原尺寸 + 變體）、
+  放大幀不跑點陣處理。混掃本身就讓兩邊都變差（DM 69 → 54、QR 照片 11 → 8），README 已說明。QR 流程改動用
   `node scripts/sim-qr.mjs --photos pics/IMG_39*.png --synthetic` 評估（鏡射 scanner.ts，改流程要同步改它）。
 - sim-live 對微小擾動與 CPU 負載都敏感（同版本 ±4 幀；機器忙時 40 ms 預算會截斷變體）：比較兩版要跑多個起始幀
   （`files.slice(k)`）看分佈，並配合與路徑無關的指標（oracle 裁切逐變體命中、定位召回）。

@@ -46,15 +46,36 @@ const TRACK_SIDE_FACTOR = 2.5
  * `aux` 裁切（上次位置周圍、原尺寸），解碼器先解它、命中就不用解主幀；主幀照常走階梯（保留發現能力）。
  * aux 連續 `trackFrames` 幀沒解出就放掉。這是給點陣碼用的：一旦找到，後續每幀都能在小裁切上多試幾個變體。
  */
-export function createScaleController(options: Required<DecodeScaleOptions>, roi: Roi | null, trackFrames = 0, zoomUpscale = true, skipSameWidth = true) {
+/** ScaleController 的模式差異（一般 / 點陣 / 混掃由 scanner.ts 的 makeScale 決定）。 */
+export interface ScaleBehavior {
+  /** > 0 開追蹤（aux 裁切），連續幾次 aux miss 才放掉。點陣模式用。預設 0。 */
+  readonly trackFrames?: number
+  /** `located` 候選預設要不要放大（`report` 可逐個覆寫）。點陣模式預設不放大。預設 true。 */
+  readonly zoomUpscale?: boolean
+  /** 跳過實際輸出寬度相同的級距。點陣模式關（DM 需要全解析度幀）。預設 true。 */
+  readonly skipSameWidth?: boolean
+  /**
+   * 放大級停留幾幀沒結果才往下（預設 = escalateAfterFrames）。混掃時縮短：放大幀不跑點陣處理，
+   * 停太久會吃掉 DM 的發現幀（實測停 5 幀 DM 影片 52 → 42）。
+   */
+  readonly upDwellFrames?: number
+}
+
+/**
+ * @param behavior 模式差異（見 {@link ScaleBehavior}）。**相容舊版**：傳數字等同 `{ trackFrames: n }`（0.2.x 的第三個參數）。
+ */
+export function createScaleController(options: Required<DecodeScaleOptions>, roi: Roi | null, behavior: ScaleBehavior | number = {}) {
+  const b: ScaleBehavior = typeof behavior === 'number' ? { trackFrames: behavior } : behavior
+  const { trackFrames = 0, zoomUpscale = true, skipSameWidth = true, upDwellFrames = options.escalateAfterFrames } = b
   const factor = options.upscale >= 2 ? options.upscale : 0
   /** 階梯：基準 + 升級 + （有開）放大級。放大級在陣列裡用 -1 表示。 */
   const ladder = [options.base, ...options.ladder, ...(factor ? [-1] : [])]
-  /** 候選放大裁切的放大倍數（點陣模式不放大，由呼叫端決定）；輸出寬上限避免大候選變成巨圖。 */
-  const zoomFactor = factor && zoomUpscale ? factor : 1
   let index = 0
   let misses = 0
-  const zoomQueue: Rect[] = []
+  /** 候選放大佇列；`up` = 這個候選要放大 `factor` 倍（QR / 1D 候選）還是原尺寸（點陣 DM 候選）。 */
+  const zoomQueue: { rect: Rect; up: boolean }[] = []
+  /** 上一個放大幀有沒有放大（解出後繼續放大同一處時沿用）。 */
+  let lastZoomUp = false
   let track: { rect: Rect; symbolWidth: number; misses: number } | null = null
   /** 上一個 plan 是不是候選放大幀：放大幀的 `located` 不再排放大，否則會一直放大同一個解不出的候選。 */
   let lastWasZoom = false
@@ -63,10 +84,12 @@ export function createScaleController(options: Required<DecodeScaleOptions>, roi
     const roiRect = roiToImageRect(roi, image)
     const aux = track ? { aux: { crop: track.rect, symbolWidth: track.symbolWidth } } : {}
 
-    const zoom = zoomQueue.shift()
-    lastWasZoom = zoom !== undefined
-    if (zoom) {
-      const tw = zoomFactor > 1 ? Math.min(ZOOM_MAX_WIDTH, Math.round(zoom.width * zoomFactor)) : 0
+    const next = zoomQueue.shift()
+    lastWasZoom = next !== undefined
+    if (next) {
+      const zoom = next.rect
+      lastZoomUp = next.up
+      const tw = next.up && factor ? Math.min(ZOOM_MAX_WIDTH, Math.round(zoom.width * factor)) : 0
       return { crop: zoom, targetWidth: tw > zoom.width ? tw : 0, level: 'zoom', ...aux }
     }
 
@@ -94,10 +117,12 @@ export function createScaleController(options: Required<DecodeScaleOptions>, roi
   }
 
   /**
-   * @param candidates 點密度定位給的候選（整幀沒結果時）
+   * @param candidates 點密度定位給的候選（整幀沒結果時）——一律原尺寸（點陣 DM 專用）
    * @param auxMiss 這幀有 aux 裁切但沒在裡面解出（追蹤 miss）
+   * @param upscaleZoom `located` 的候選要不要放大；不給 = 建構時的 `zoomUpscale`。
+   *   混掃（QR + DM）時由呼叫端依候選格式決定：QR / 1D 放大，DM 原尺寸（膨脹核依原尺寸調校）。
    */
-  function report(outcome: DecodeOutcome, image: Size, quad?: Quad<'image'>, candidates?: readonly Rect[], auxMiss = false) {
+  function report(outcome: DecodeOutcome, image: Size, quad?: Quad<'image'>, candidates?: readonly Rect[], auxMiss = false, upscaleZoom = zoomUpscale) {
     if (auxMiss && track && ++track.misses >= trackFrames) track = null
     if (outcome === 'decoded') {
       misses = 0
@@ -105,19 +130,20 @@ export function createScaleController(options: Required<DecodeScaleOptions>, roi
         setTrack(quad, image)
         // 放大幀解出：下一幀繼續放大同一處。否則下一幀回到整幀（解不出）→ 再放大，命中變成隔幀出現，
         // debounce 要「連續」N 幀永遠湊不滿，只有放大才解得出的碼就永遠不會發 decoded。碼離開畫面就自然回到階梯。
-        if (lastWasZoom && options.zoomToCandidate) pushZoom(expandRect(quadBounds(quad), ZOOM_PADDING, roiToImageRect(roi, image)))
+        if (lastWasZoom && options.zoomToCandidate) pushZoom(expandRect(quadBounds(quad), ZOOM_PADDING, roiToImageRect(roi, image)), lastZoomUp)
       }
       return
     }
     if (outcome === 'located' && quad) {
       // 放大幀自己回報的候選不再排放大：同一塊原尺寸裁切再解一次結果不會變，只會把掃描卡死在這個候選上
       // （實測：解不出的候選讓後續每一幀都是放大幀，階梯永遠升不上去、整幀再也不看）
-      if (options.zoomToCandidate && !lastWasZoom) pushZoom(expandRect(quadBounds(quad), ZOOM_PADDING, roiToImageRect(roi, image)))
+      if (options.zoomToCandidate && !lastWasZoom) pushZoom(expandRect(quadBounds(quad), ZOOM_PADDING, roiToImageRect(roi, image)), upscaleZoom)
       setTrack(quad, image)
     }
-    if (outcome === 'none' && candidates) for (const c of candidates) pushZoom(clampSquare(c, roiToImageRect(roi, image)))
+    if (outcome === 'none' && candidates) for (const c of candidates) pushZoom(clampSquare(c, roiToImageRect(roi, image)), false)
     misses++
-    if (ladder.length > 1 && misses >= options.escalateAfterFrames) {
+    const dwell = ladder[index] === -1 ? upDwellFrames : options.escalateAfterFrames
+    if (ladder.length > 1 && misses >= dwell) {
       misses = 0
       // 跳過與目前「實際輸出寬度」相同的級距：1080 寬的幀上 1280 與 0（全解析度）是同一件事，
       // 不跳就會白跑一輪全解析度，放大級也晚 5 幀才輪到
@@ -130,10 +156,10 @@ export function createScaleController(options: Required<DecodeScaleOptions>, roi
     }
   }
 
-  function pushZoom(rect: Rect) {
+  function pushZoom(rect: Rect, up: boolean) {
     if (rect.width < 8 || rect.height < 8) return
     if (zoomQueue.length >= MAX_ZOOM_QUEUE) return
-    zoomQueue.push(rect)
+    zoomQueue.push({ rect, up })
   }
 
   return {
@@ -152,6 +178,7 @@ export function createScaleController(options: Required<DecodeScaleOptions>, roi
       zoomQueue.length = 0
       track = null
       lastWasZoom = false
+      lastZoomUp = false
     },
   }
 }

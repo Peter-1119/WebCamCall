@@ -42,6 +42,8 @@ function percentile(sorted: number[], p: number): number {
  * 掃描器門面：把狀態機、相機、幀來源、裁切縮放、解碼器、debounce 接起來。
  * 各模組的細節見各自檔案；這裡只負責生命週期與事件。
  */
+/** 混掃（QR / 1D + DM）時放大級只停幾幀：放大幀不跑點陣處理，停滿 5 幀會讓 DM 影片命中 52 → 42。 */
+const MIXED_UP_DWELL_FRAMES = 2
 /** 點陣模式：找到位置後，追蹤裁切連續幾幀沒解出才放掉。 */
 const DOTTED_TRACK_FRAMES = 10
 /** 點密度定位一幀最多給幾個候選。 */
@@ -79,13 +81,23 @@ export const createScanner: CreateScanner = (video, options = {}) => {
   const grabber = createFrameGrabber()
   const debouncer = createDebouncer({ debounceFrames: opts.debounceFrames, rescanDelayMs: opts.rescanDelayMs })
   const dottedEnabled = () => (opts.dotted === 'auto' ? opts.formats.includes('data_matrix') : opts.dotted)
-  // 點陣模式才開追蹤（交替出「追蹤裁切」幀）；一般 QR / 1D 的每幀流程完全不變
-  // 點陣模式：不開放大級、候選裁切不放大、不跳過重複級距（膨脹核與成本都依原尺寸調校；
-  // 實測跳過「1280 = 全解析度」那一級會讓 DM 影片命中 70 → 51，全解析度幀對遠拍 DM 很重要）
-  const makeScale = () =>
-    dottedEnabled()
-      ? createScaleController({ ...opts.decodeScale, upscale: 0 }, opts.roi, DOTTED_TRACK_FRAMES, false, false)
-      : createScaleController(opts.decodeScale, opts.roi, 0)
+  /** formats 裡有 Data Matrix 以外的格式（混掃 QR / 1D + DM）。 */
+  const hasNonDm = () => opts.formats.some((f) => f !== 'data_matrix')
+  // 點陣模式才開追蹤（aux 裁切）；一般 QR / 1D 的每幀流程完全不變。
+  // 點陣模式：不跳過重複級距（實測跳過「1280 = 全解析度」那一級會讓 DM 影片命中 70 → 51），
+  // 點陣候選維持原尺寸（膨脹核依原尺寸調校）。
+  // **混掃**（formats 也有 QR / 1D）時放大級照開、QR / 1D 的候選照樣放大——否則加了 data_matrix 就等於
+  // 把 QR 的小碼 / 彩色標籤加強全部關掉（實測 QR 影片：0.4 s → 12 s 才確認）。純 DM 的流程不變。
+  const makeScale = () => {
+    if (!dottedEnabled()) return createScaleController(opts.decodeScale, opts.roi)
+    const mixed = hasNonDm()
+    return createScaleController(mixed ? opts.decodeScale : { ...opts.decodeScale, upscale: 0 }, opts.roi, {
+      trackFrames: DOTTED_TRACK_FRAMES,
+      zoomUpscale: false,
+      skipSameWidth: false,
+      upDwellFrames: MIXED_UP_DWELL_FRAMES,
+    })
+  }
   let scale: ScaleController = makeScale()
   const dottedCycler = createDottedCycler()
   const colorCycler = createColorCycler(() => opts.colorMode)
@@ -185,7 +197,11 @@ export const createScanner: CreateScanner = (video, options = {}) => {
       }
       if (dottedWasm) {
         if (plan.aux) request = { ...request, aux: { variants: cropVariants(plan.aux.symbolWidth), maxMs: DOTTED_CROP_BUDGET_MS } }
-        if (plan.level === 'zoom') {
+        if (plan.targetWidth > plan.crop.width) {
+          // 放大幀（混掃的放大級、QR / 1D 候選放大）：給 QR / 1D 用，不跑點陣變體與定位
+          // （膨脹核依原尺寸調校，放大後的像素也會讓每個變體貴 ~9 倍）
+          request = { ...request, tryHarder: true }
+        } else if (plan.level === 'zoom') {
           request = { ...request, tryHarder: true, dotted: cropVariants(), maxMs: DOTTED_CROP_BUDGET_MS }
         } else {
           const hint = lastLocatedWidth !== null ? kernelFromSymbolWidth(lastLocatedWidth * frame.scale) : undefined
@@ -220,18 +236,23 @@ export const createScanner: CreateScanner = (video, options = {}) => {
     // 單一模式：畫面裡有多個碼時只取離掃描框中心最近的一個，行為可預期，
     // 使用者會學到「把要掃的碼對進框中間」。多碼模式才全部回報。
     let results = out.results
-    let located = out.located
+    let locatedPairs = out.located.map((quad, i) => ({ quad, format: out.locatedFormats?.[i] ?? null }))
     if (!opts.multi) {
       const center = { x: plan.crop.x + plan.crop.width / 2, y: plan.crop.y + plan.crop.height / 2 }
       const r = pickClosest(results, (x) => x.quad, center)
       results = r ? [r] : []
-      const l = pickClosest(located, (q) => q, center)
-      located = l ? [l] : []
+      const l = pickClosest(locatedPairs, (x) => x.quad, center)
+      locatedPairs = l ? [l] : []
     }
+    const located = locatedPairs.map((x) => x.quad)
 
     if (results.length > 0) scale.report('decoded', imageSize, results[0]!.quad, undefined, out.auxMiss)
-    else if (located.length > 0) scale.report('located', imageSize, located[0], undefined, out.auxMiss)
-    else scale.report('none', imageSize, undefined, out.candidates, out.auxMiss)
+    else if (locatedPairs.length > 0) {
+      // 點陣模式下只有 QR / 1D 候選放大；DM（或認不出格式的）候選原尺寸 + 點陣變體
+      const f = locatedPairs[0]!.format
+      const upscaleZoom = !dottedEnabled() || (f !== null && f !== 'data_matrix')
+      scale.report('located', imageSize, locatedPairs[0]!.quad, undefined, out.auxMiss, upscaleZoom)
+    } else scale.report('none', imageSize, undefined, out.candidates, out.auxMiss)
     lastLocatedWidth = located.length > 0 ? quadBounds(located[0]!).width : results.length > 0 ? quadBounds(results[0]!.quad).width : null
 
     for (const quad of located) {
@@ -462,8 +483,9 @@ export const createScanner: CreateScanner = (video, options = {}) => {
       const roiChanged = next.roi !== opts.roi
       const scaleChanged = next.decodeScale !== opts.decodeScale
       const dottedBefore = dottedEnabled()
+      const mixedBefore = hasNonDm()
       opts = next
-      if (roiChanged || scaleChanged || dottedEnabled() !== dottedBefore) scale = makeScale()
+      if (roiChanged || scaleChanged || dottedEnabled() !== dottedBefore || hasNonDm() !== mixedBefore) scale = makeScale()
       if (patch.colorMode !== undefined) colorCycler.reset()
       debouncer.update({ debounceFrames: opts.debounceFrames, rescanDelayMs: opts.rescanDelayMs })
       source?.setTargetFps(opts.targetFps)

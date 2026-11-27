@@ -14,6 +14,11 @@ export interface DecodeOutput {
   readonly results: readonly DecodedSymbol[]
   /** 找到位置但解不出內容（只有 wasm 會有）。 */
   readonly located: readonly Quad<'image'>[]
+  /**
+   * 與 `located` 一一對應：zxing 認為這個候選是什麼格式（認不得為 `null`）。
+   * 混掃（QR + DM）時用來決定候選放大要不要放大、要不要跑點陣變體。只有 wasm 會有。
+   */
+  readonly locatedFormats?: readonly (BarcodeFormat | null)[]
   /** 解碼器內部耗時（毫秒，不含傳輸）。 */
   readonly decodeMs: number
   /** 結果是否來自點陣膨脹的第二次嘗試（給輪替器記住有效的核）。 */

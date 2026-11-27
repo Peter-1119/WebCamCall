@@ -1,7 +1,7 @@
 import type { GrabbedFrame } from '../camera/frame-grabber'
 import { createDecoderError } from '../errors'
 import { toImageSpace } from '../geometry'
-import type { Quad, Rect, WasmOptions } from '../types'
+import type { BarcodeFormat, Quad, Rect, WasmOptions } from '../types'
 import { fromZxingFormat, toZxingFormats } from './format-map'
 import type { DottedVariant } from './morphology'
 import type { DecodedSymbol, DecodeOutput, DecoderPort, DecodeRequest } from './port'
@@ -295,12 +295,14 @@ export async function createWasmDecoder(options: WasmOptions, deps: WasmDecoderD
 
     const results: DecodedSymbol[] = []
     const located: Quad<'image'>[] = []
+    const locatedFormats: (BarcodeFormat | null)[] = []
     // aux 的結果用 aux 的 crop / scale 換算
     const space = response.fromAux && frame.aux ? frame.aux : frame
     for (const r of response.results) {
       const quad = rawToQuad(r, space)
       if (!r.isValid) {
         located.push(quad)
+        locatedFormats.push(fromZxingFormat(r.format) ?? null)
         continue
       }
       const format = fromZxingFormat(r.format)
@@ -321,6 +323,7 @@ export async function createWasmDecoder(options: WasmOptions, deps: WasmDecoderD
     return {
       results,
       located,
+      locatedFormats,
       decodeMs: response.decodeMs,
       dottedHit: response.dottedHit,
       ...(response.dottedVariant ? { dottedVariant: response.dottedVariant } : {}),

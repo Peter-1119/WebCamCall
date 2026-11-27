@@ -43,6 +43,7 @@ const DOTTED_LOCATE_K = 3
 const DOTTED_SYMBOL_PX = 66
 const DOTTED_CROP_BUDGET_MS = 40
 const DOTTED_INPLACE_MIN_SCALE = 0.75
+const MIXED_UP_DWELL_FRAMES = Number(process.env.UP_DWELL ?? 2)
 function cropVariants(symbolWidth) {
   const k = symbolWidth !== undefined ? kernelFromSymbolWidth(symbolWidth) : 3
   const kernels = [...new Set([k, Math.min(17, k + 2), Math.max(3, k - 2)])]
@@ -71,6 +72,20 @@ function loadPng(path) {
 
 /** 裁切 + 縮放（區域平均），模擬 grabber 的 drawImage */
 function cropResize(gray, w, h, crop, targetWidth) {
+  if (targetWidth > crop.width) {
+    // 放大（混掃的放大級 / QR 候選放大）：雙線性，≈ drawImage 的 imageSmoothing 放大
+    const scale = targetWidth / crop.width
+    const tw = Math.round(crop.width * scale), th = Math.round(crop.height * scale)
+    const out = new Uint8Array(tw * th)
+    for (let y = 0; y < th; y++) {
+      const fy0 = Math.min(h - 1, Math.max(0, crop.y + (y + 0.5) / scale - 0.5)), y0 = Math.floor(fy0), y1 = Math.min(h - 1, y0 + 1), fy = fy0 - y0
+      for (let x = 0; x < tw; x++) {
+        const fx0 = Math.min(w - 1, Math.max(0, crop.x + (x + 0.5) / scale - 0.5)), x0 = Math.floor(fx0), x1 = Math.min(w - 1, x0 + 1), fx = fx0 - x0
+        out[y * tw + x] = (gray[y0 * w + x0] * (1 - fx) + gray[y0 * w + x1] * fx) * (1 - fy) + (gray[y1 * w + x0] * (1 - fx) + gray[y1 * w + x1] * fx) * fy
+      }
+    }
+    return { gray: out, w: tw, h: th, scale }
+  }
   const scale = targetWidth > 0 && targetWidth < crop.width ? targetWidth / crop.width : 1
   const tw = Math.max(1, Math.round(crop.width * scale))
   const th = Math.max(1, Math.round(crop.height * scale))
@@ -102,8 +117,16 @@ const quadWidth = (q) => Math.max(q[0].x, q[1].x, q[2].x, q[3].x) - Math.min(q[0
 
 const cycler = createDottedCycler()
 const files = readdirSync(dir).filter((f) => f.toLowerCase().endsWith('.png')).sort()
-// 與 scanner.ts 相同：點陣模式不開放大級、候選裁切不放大
-const scale = dottedOn ? createScaleController({ ...DEFAULT_DECODE_SCALE, upscale: 0 }, roi, trackOn ? DOTTED_TRACK_FRAMES : 0, false, false) : createScaleController(DEFAULT_DECODE_SCALE, roi, 0)
+// 與 scanner.ts 的 makeScale 相同：點陣模式不跳過重複級距、點陣候選原尺寸；混掃（還有 QR / 1D）時放大級照開
+const mixed = formats.some((f) => f !== 'DataMatrix')
+const scale = dottedOn
+  ? createScaleController(mixed ? DEFAULT_DECODE_SCALE : { ...DEFAULT_DECODE_SCALE, upscale: 0 }, roi, {
+      trackFrames: trackOn ? DOTTED_TRACK_FRAMES : 0,
+      zoomUpscale: false,
+      skipSameWidth: false,
+      upDwellFrames: MIXED_UP_DWELL_FRAMES,
+    })
+  : createScaleController(DEFAULT_DECODE_SCALE, roi)
 const rows = []
 let scratch = null
 let lastLocatedWidth = null
@@ -114,7 +137,9 @@ for (const f of files) {
   const gray = rgbaToGray(img.data)
   const imageSize = { width: img.width, height: img.height }
   const plan = scale.plan(imageSize)
-  const isCrop = plan.level === 'zoom'
+  // 放大幀（混掃的放大級 / QR 候選放大）：與 scanner.ts 相同，不跑點陣變體與定位
+  const upscaled = plan.targetWidth > plan.crop.width
+  const isCrop = plan.level === 'zoom' && !upscaled
   const tryHarder = isCrop || plan.level !== 'base'
   const t0 = performance.now()
 
@@ -156,7 +181,7 @@ for (const f of files) {
   let variant = null
   if (ok && !fromAux) label = 'raw'
   let dottedHit = false
-  if (!ok && dottedOn) {
+  if (!ok && dottedOn && !upscaled) {
     // 裁切幀：一組帽濾波變體（預算內）；整幀：輪替器給一個
     const variants = isCrop ? cropVariants(plan.symbolWidth) : [(variant = cycler.next(lv.w, lastLocatedWidth !== null ? kernelFromSymbolWidth(lastLocatedWidth * lv.scale) : undefined))]
     for (const v of variants) {
@@ -176,8 +201,8 @@ for (const f of files) {
   // 點密度定位：整幀、完全沒結果時
   let candidates
   let tLoc = 0
-  if (!isCrop && !fromAux) wholeCount++
-  if (locateOn && !isCrop && !ok && !located && wholeCount % locateEvery === 0) {
+  if (!isCrop && !upscaled && !fromAux) wholeCount++
+  if (locateOn && !isCrop && !upscaled && !ok && !located && wholeCount % locateEvery === 0) {
     const t1 = performance.now()
     const window = Math.max(24, Math.round(DOTTED_SYMBOL_PX * lv.scale))
     const side = (2.4 * window) / lv.scale
@@ -228,7 +253,8 @@ for (const f of files) {
   const space = fromAux ? { crop: plan.aux.crop } : plan
   const spaceLv = fromAux ? auxLv : lv
   if (ok) scale.report('decoded', imageSize, quadOf(ok, space, spaceLv), undefined, auxMiss)
-  else if (located) scale.report('located', imageSize, quadOf(located, space, spaceLv), undefined, auxMiss)
+  // 點陣模式下只有 QR / 1D 候選放大（與 scanner.ts 相同）
+  else if (located) scale.report('located', imageSize, quadOf(located, space, spaceLv), undefined, auxMiss, !dottedOn || located.format !== 'DataMatrix')
   else scale.report('none', imageSize, undefined, candidates, auxMiss)
   if (variant) {
     if (dottedHit) cycler.report(variant, true)
