@@ -15,9 +15,10 @@ const buildStamp = `${gitHash} ${new Date().toLocaleString('sv-SE', { timeZone: 
 // 給桌機自動化測試用（自簽憑證的攔截頁無法被自動化工具點過）。手機一律用 HTTPS。
 const useHttps = !process.env.PLAYGROUND_HTTP
 
-export default defineConfig({
-  // 部署到 nginx 子路徑時設 PLAYGROUND_BASE=/scanner/（結尾要有斜線）
-  base: process.env.PLAYGROUND_BASE || '/',
+export default defineConfig(({ command }) => ({
+  // build 預設部署在 nginx 子路徑 /scanner/（https://sfserver.flexium.com.tw/scanner/），dev 用根路徑。
+  // 不必再設環境變數（Git Bash 會把 "/scanner/" 轉成 Windows 路徑）；要部署到別的路徑才設 PLAYGROUND_BASE（結尾要有斜線）。
+  base: process.env.PLAYGROUND_BASE || (command === 'build' ? '/scanner/' : '/'),
   define: { __BUILD__: JSON.stringify(buildStamp) },
   plugins: [vue(), ...(useHttps ? [basicSsl()] : [])],
   // @cclemon/scanner-* 透過 workspace link 直接吃各 package 的 dist（開發時 `pnpm dev` 會同時跑 tsup --watch）。
@@ -28,4 +29,4 @@ export default defineConfig({
     host: true, // 讓手機透過區網 IP 連進來
     port: useHttps ? 5173 : 5174,
   },
-})
+}))

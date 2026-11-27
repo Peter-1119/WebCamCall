@@ -22,8 +22,7 @@ export PLAYGROUND_BASE="${PLAYGROUND_BASE:-/scanner/}"
 
 cd "$(dirname "$0")/.."
 echo "→ build packages + playground (base=$PLAYGROUND_BASE)"
-pnpm build                       # core / vue / ui 的 dist（playground 吃的是 dist）
-pnpm --filter playground build
+pnpm build:playground            # core / vue / ui 的 dist（playground 吃的是 dist）+ playground
 
 echo "→ upload to $DEPLOY_TARGET:$DEPLOY_PATH"
 ssh "$DEPLOY_TARGET" "mkdir -p '$DEPLOY_PATH' && rm -rf '$DEPLOY_PATH'/assets"

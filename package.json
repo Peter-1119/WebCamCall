@@ -8,6 +8,7 @@
   },
   "scripts": {
     "build": "node scripts/sync-docs.mjs && pnpm -r --filter \"./packages/*\" run build",
+    "build:playground": "pnpm build && pnpm --filter playground build",
     "typecheck": "pnpm -r run typecheck",
     "test": "vitest run",
     "dev": "pnpm -r --parallel --filter @cclemon/scanner-core --filter playground run dev",

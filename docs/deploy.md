@@ -7,6 +7,17 @@
 ```
 
 build → scp 到 `kw60user@10.1.5.119:/var/www/scanner` → `sudo restorecon`。
+
+手動部署：
+
+```bash
+npm run build:playground                      # 套件 dist + playground；build 預設 base 就是 /scanner/，不用設環境變數
+ssh kw60user@10.1.5.119 "rm -rf /var/www/scanner/assets"
+scp -r examples/playground/dist/* kw60user@10.1.5.119:/var/www/scanner/
+ssh -t kw60user@10.1.5.119 "sudo restorecon -Rv /var/www/scanner"
+```
+
+只換靜態檔不需要 reload nginx；改了 nginx 設定或 `mime.types` 才要 `sudo nginx -t && sudo systemctl reload nginx`。
 對外網址 `https://sfserver.flexium.com.tw/scanner/`，TLS 由 IT 反向代理終結，VM 的 nginx 只吃 HTTP:3000。
 
 ## 必知的坑（每一條都踩過）
@@ -52,10 +63,11 @@ deploy 腳本已包含；手動上傳時別忘了。
 ### 4. Windows Git Bash 的路徑轉換
 
 `PLAYGROUND_BASE=/scanner/` 會被 MSYS 轉成 `C:/Program Files/Git/scanner/`。
-deploy 腳本已設 `MSYS_NO_PATHCONV=1`；自己跑 build 時要記得：
+playground 的 `vite build` 預設 base 已是 `/scanner/`，一般不需要設這個變數；要部署到別的子路徑時才設，而且在 Git Bash 要加
+`MSYS_NO_PATHCONV=1`：
 
 ```bash
-MSYS_NO_PATHCONV=1 PLAYGROUND_BASE=/scanner/ pnpm --filter playground build
+MSYS_NO_PATHCONV=1 PLAYGROUND_BASE=/other/ npm run build:playground
 ```
 
 ### 5. Permissions-Policy
