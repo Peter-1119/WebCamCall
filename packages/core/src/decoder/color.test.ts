@@ -38,6 +38,15 @@ describe('createColorCycler', () => {
     expect([c.next(), c.next()]).toEqual(['max', 'max'])
   })
 
+  it('current：回傳上一次 next() 的模式、不推進輪替（候選放大幀用）', () => {
+    const c = createColorCycler(() => 'auto')
+    expect(c.next()).toBe('luminance')
+    expect(c.next()).toBe('max')
+    expect(c.current).toBe('max')
+    expect(c.current).toBe('max')
+    expect(c.next()).toBe('luminance')
+  })
+
   it('reset 清掉鎖定', () => {
     const c = createColorCycler(() => 'auto')
     c.report('max', true)

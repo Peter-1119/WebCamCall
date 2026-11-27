@@ -91,6 +91,20 @@ describe('scale controller', () => {
     expect(up!.targetWidth).toBe(1920)
   })
 
+  it('upscale: 寬而矮的 ROI 上，放大區每邊至少 400 px（不超過 ROI）', () => {
+    const portrait = { width: 1080, height: 1440 }
+    const sc = createScaleController({ ...opts, upscale: 3, ladder: [] }, { x: 0.1, y: 0.3, width: 0.8, height: 0.4 })
+    let up: ReturnType<typeof sc.plan> | undefined
+    for (let i = 0; i < 10 && !up; i++) {
+      const p = sc.plan(portrait)
+      if (p.level === 'up') up = p
+      sc.report('none', portrait)
+    }
+    // ROI 864×576：中央 1/3 只有 288×192 → 拉到 400×400
+    expect(up!.crop).toEqual({ x: 340, y: 520, width: 400, height: 400 })
+    expect(up!.targetWidth).toBe(1200)
+  })
+
   it('upscale: 候選放大裁切也放大；zoomUpscale=false（點陣模式）維持原尺寸', () => {
     const quad = rectToQuad({ x: 900, y: 500, width: 100, height: 100 })
     const a = createScaleController({ ...opts, upscale: 3 }, null)

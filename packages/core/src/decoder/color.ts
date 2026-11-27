@@ -23,13 +23,19 @@ export function createColorCycler(mode: () => ColorMode) {
   let sticky: GrayMode | null = null
   let misses = 0
 
+  let last: GrayMode = 'luminance'
   return {
+    /** 目前（上一次 next() 給出）的模式，不推進輪替。候選放大幀用：要跟「找到候選」那一幀同一種灰階。 */
+    get current(): GrayMode {
+      const m = mode()
+      return m === 'auto' ? last : m
+    },
     next(): GrayMode {
       const m = mode()
       if (m !== 'auto') return m
-      if (sticky) return sticky
+      if (sticky) return (last = sticky)
       flip = !flip
-      return flip ? 'luminance' : 'max'
+      return (last = flip ? 'luminance' : 'max')
     },
     report(used: GrayMode, decoded: boolean) {
       if (mode() !== 'auto') return
@@ -42,6 +48,7 @@ export function createColorCycler(mode: () => ColorMode) {
       }
     },
     reset() {
+      last = 'luminance'
       flip = false
       sticky = null
       misses = 0

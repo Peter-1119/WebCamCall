@@ -18,6 +18,11 @@ export type DecodeOutcome = 'decoded' | 'located' | 'none'
 
 /** 候選放大時 bbox 外擴的比例：quad 周圍多留 50%，讓 quiet zone 與定位圖案都在框內。 */
 const ZOOM_PADDING = 0.5
+/**
+ * 放大級的來源區塊邊長下限（原始影像 px）。ROI 中央 1/factor 在寬而矮的 ROI 上太小
+ * （0.8×0.4 的 ROI 在 1080 寬的幀上只剩 288×192），碼稍微偏離中心就被切掉；實測 8 張照片 5 張落在區外。
+ */
+const UP_MIN_SIDE = 400
 /** 候選放大裁切放大後的寬度上限（px）。 */
 const ZOOM_MAX_WIDTH = 1280
 /** 候選佇列上限（點密度定位一幀最多給 3 個）。 */
@@ -68,8 +73,9 @@ export function createScaleController(options: Required<DecodeScaleOptions>, roi
     const width = ladder[index] ?? 0
     if (width === -1) {
       // 放大級：ROI 中央 1/factor 的區塊放大 factor 倍（輸出大小 ≈ ROI）
-      const w = Math.max(8, Math.round(roiRect.width / factor))
-      const h = Math.max(8, Math.round(roiRect.height / factor))
+      // ROI 中央 1/factor，但每邊至少 UP_MIN_SIDE（不超過 ROI）
+      const w = Math.max(8, Math.min(roiRect.width, Math.max(UP_MIN_SIDE, Math.round(roiRect.width / factor))))
+      const h = Math.max(8, Math.min(roiRect.height, Math.max(UP_MIN_SIDE, Math.round(roiRect.height / factor))))
       const crop = { x: Math.round(roiRect.x + (roiRect.width - w) / 2), y: Math.round(roiRect.y + (roiRect.height - h) / 2), width: w, height: h }
       return { crop, targetWidth: w * factor, level: 'up', ...aux }
     }

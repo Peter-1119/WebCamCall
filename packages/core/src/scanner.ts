@@ -179,7 +179,8 @@ export const createScanner: CreateScanner = (video, options = {}) => {
       // - 候選放大幀（zoom，原尺寸小圖）：一次試一組帽濾波變體，小圖便宜
       let request: DecodeRequest = { formats: opts.formats, multi: opts.multi, tryHarder: plan.level !== 'base' }
       if (p.backend === 'wasm') {
-        gray = colorCycler.next()
+        // 候選放大幀沿用找到候選那一幀的灰階（候選常常只在 max 下才定位得到，換回亮度就解不出）
+        gray = plan.level === 'zoom' ? colorCycler.current : colorCycler.next()
         if (gray === 'max') request = { ...request, gray }
       }
       if (dottedWasm) {

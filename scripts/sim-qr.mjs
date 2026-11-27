@@ -173,7 +173,8 @@ for (const sc of scenes) {
   const levels = {}
   for (let fi = 0; fi < FRAMES; fi++) {
     const plan = scale.plan(size)
-    const gray = color.next()
+    // 與 scanner.ts 相同：候選放大幀沿用找到候選那一幀的灰階
+    const gray = plan.level === 'zoom' ? color.current : color.next()
     const s = plan.targetWidth > 0 ? plan.targetWidth / plan.crop.width : 1
     const tw = Math.max(1, Math.round(plan.crop.width * s)), th = Math.max(1, Math.round(plan.crop.height * s))
     const t0 = performance.now()
