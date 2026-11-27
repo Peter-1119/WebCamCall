@@ -119,3 +119,38 @@ playground 預設 ROI 0.8×0.4：放大級的「ROI 中央 1/3」在 1080 寬的
 | 合成回歸 20 場景（有 / 無 ROI） | — | 20 / 20 |
 
 仍解不出：IMG_3988（透視壓扁）、IMG_3989（QR 47 px ≈ 1.9 px/模組）、IMG_3992（遠拍）——要靠近或 zoom。
+
+## 7. 文獻 / 業界掃描（2026-11-27）與 oracle 驗證
+
+### 外部證據
+
+| 來源 | 等級 | 重點 |
+|---|---|---|
+| Sensors 2022「Performance of QR Code Detectors near Nyquist Limits」（ZBar / ZXing / OpenCV） | A（同儕審查） | 實務解碼需**每模組 ≥ 3–3.5 px，不論模糊程度**；2 px 才開始有零星命中；1–3 px 區間 ZXing / OpenCV 優於 ZBar |
+| EgoQR（Meta Reality Labs，arXiv 2410.05497，2024） | B（預印本） | 偵測後在**裁切**上依序重試：反色 → 4 個尺度 → Otsu → CLAHE ×2 → 膨脹/侵蝕 → 最後才超解析。ZXing 17% → 整套 64%；**超解析只 +2.6%**（~20 ms） |
+| zxing-cpp 維護者（issues #126、#344、#610、#1016） | B | 低對比：LocalAverage 抓不到淺色前景，建議灰階預處理 / GlobalHistogram；小 / 糊：「線性放大 250% 就解出了」；QR 靜區要求不會放寬；LocalAverage 區塊大小不可調 |
+| Dynamsoft 文件（ColourConversionModes、off-screen 範本） | C（廠商） | 可調 RGB 通道權重（例：只用紅色）、HSV 通道；拍螢幕用 TextureDetection + TextureRemoval |
+| OpenCV WeChat QR | B | CNN 偵測 + CNN 超解析；需 opencv.js + Caffe 模型，未查到瀏覽器實測 |
+| Scanbot / Scandit 文件 | C | 小碼：zoom、鎖定近焦、提高解析度 |
+| Dynamsoft 主辦的 benchmark（536 張） | C | 開源中 BoofCV 60.7% > WeChat 48.9% > ZBar 39.0% > ZXing 31.9% |
+
+### oracle 驗證（1080 寬、16 個 QR、已知位置）
+
+| 因子 | 最佳命中 |
+|---|---|
+| 放大 ×1 / ×2 / ×3 / ×4（雙三次） | 2 / 6 / 8 / **10** |
+| 通道 lum / max / B | 6 / 9 / **10** |
+| 預處理 原圖 / 開運算 / 閉運算 / Otsu | 9 / **10** / 8 / 7 |
+| 二值化 LocalAverage / GlobalHistogram / FixedThreshold | **10** / 7 / 7 |
+| `tryDenoise` 關 / 開 | 10 / 10（無效） |
+| 所有組合聯集 | **14**（剩 2 個是 IMG_3992 標籤框偵測錯誤） |
+
+最佳單一組合：B × 4 + 灰階開運算（核 = 放大倍數，去螢幕格紋亮點）+ LocalAverage = 10/16。
+
+### 結論
+
+- **沒有「一個選項就解決」的方法**：`tryDenoise`、全域 / Otsu 二值化、CLAHE 都無效或更差。
+- 主要槓桿是**每模組像素數**（論文門檻 3–3.5 px）：取像端 zoom / 靠近 > 演算法放大 ×3–×4。
+- 便宜的「裁切多變體重試」（EgoQR 式）是唯一還有空間的演算法方向：候選裁切上試 ×4、B 通道、開運算，預期 8 → 10–14 / 16。
+- 不建議：超解析 CNN（業界實測只 +2.6%，模型 + 推論成本）、WeChat / opencv.js（體積大、未驗證）、去摩爾紋 CNN。
+- B 通道對「黑墨 / 黃底」會失敗（黃色的 B ≈ 19），只能當候選裁切的額外變體，不能取代 max。
