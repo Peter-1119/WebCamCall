@@ -317,12 +317,13 @@ interface ScannerOptions {
   emitStats?: boolean                  // false
   dotted?: boolean | 'auto'            // 'auto'
   colorMode?: 'auto' | 'luminance' | 'max' // 'auto'（只對 wasm 有效，見 §11）
+  lowPass?: boolean                    // true：原尺寸 / 放大的幀先 3×3 平滑（拍螢幕的像素網格，見 §11）
 }
 ```
 
 ### 哪些可以熱更新（`updateOptions()`，不重啟相機）
 
-`formats`、`roi`、`targetFps`、`debounceFrames`、`rescanDelayMs`、`multi`、`decodeScale`、`dotted`、`colorMode`。
+`formats`、`roi`、`targetFps`、`debounceFrames`、`rescanDelayMs`、`multi`、`decodeScale`、`dotted`、`colorMode`、`lowPass`。
 其他（`backend`、`camera`、`wasm`）要 `stop()` 再 `start()`。
 
 ### `backend`
@@ -467,6 +468,7 @@ zxing 對一維（掃線）與二維（定位圖案）是兩套演算法，只�
 | 處理 | 只有 QR / 1D | 只有 `data_matrix` | 混掃（兩種都有） |
 |---|---|---|---|
 | 灰階輪替（`colorMode`，彩色標籤） | ✓ | ✓ | ✓ |
+| 3×3 平滑（`lowPass`，原尺寸 / 放大的幀） | ✓ | — | ✓（只動主幀；點陣變體用未平滑的灰階） |
 | 放大級（ROI 中央 ×3，小碼） | ✓（停 5 幀） | — | ✓（**只停 2 幀**，讓出時間給 DM） |
 | 候選放大裁切 | ×3 | 原尺寸 + 點陣變體 | **依候選格式**：zxing 認為是 QR / 1D → ×3；DM 或點密度候選 → 原尺寸 + 點陣變體 |
 | 點陣處理（膨脹、點密度定位、追蹤） | — | ✓ | ✓（放大幀除外） |
@@ -478,7 +480,7 @@ zxing 對一維（掃線）與二維（定位圖案）是兩套演算法，只�
 |---|---|---|---|
 | QR 影片（337 幀，iPad 1080p） | 55 幀命中、**0.4 s** 確認 | 48 幀、**0.4 s** 確認 | 0 幀 |
 | QR 照片 14 張（當即時畫面，ROI 0.8×0.4） | **11** 張確認 | **8** 張 | 0 張 |
-| DM 影片（448 幀，模組 3 px） | **69** 幀（5 起始幀平均） | **54** 幀 | 52 幀 |
+| DM 影片（448 幀，模組 3 px） | **69** 幀（5 起始幀平均） | **57** 幀 | 52 幀 |
 
 **建議**：
 
@@ -529,6 +531,12 @@ decodeScale: { base: 640, ladder: [960, 1280, 0], escalateAfterFrames: 5, zoomTo
 靜區被判成黑、定位圖案被破壞——連 12 MP 原圖都解不出。`'auto'`（預設）會在沒結果時逐幀交替「亮度」與 `max(R,G,B)`，
 解出就鎖定該模式；每幀仍只解一次。彩色墨印在白底時 `max` 會讓墨消失，所以不要固定成 `'max'`，除非場景確定。
 實測（青色標籤、黃色照明，1080p）：亮度 0/16 → 放大級 + `max` 8/16（桌機 Chrome）。
+
+**拍螢幕（`lowPass`）**：相機靠近螢幕時會把像素之間的縫隙拍成一層比 QR 模組還細的網格，zxing 的二值化把每個模組切碎——
+**QR 越大、靠越近反而越解不出**（iPad 螢幕錄影：QR 7–13 px/模組的 20 秒全部失敗）。`lowPass: true`（預設）在縮放比 ≥ 0.9
+的幀先做 3×3 平滑把網格抹掉；縮小的幀本身有區域平均、不做（小碼 2.5 px/模組時再平滑會掉 30 → 24/30）。
+實測 iPad 近拍螢幕影片（188 幀，QR 6 px/模組）：命中 52 → **131** 幀、首次確認 2.8 s → **1.7 s**。
+掃實體標籤（沒有螢幕網格）時它幾乎不影響結果；要關掉用 `lowPass: false`。
 
 一維條碼很細時可把 `base` 提到 800；碼一定很大（例如貼在箱子上）可把 `ladder` 設 `[]` 省事。
 
@@ -902,6 +910,7 @@ console.log('[scanner] core', VERSION)   // build 時從 package.json 編進 dis
 | 跳過實際寬度相同的級距（1080 寬的幀上 1280 = 全解析度） | 非點陣模式；一輪少 5 幀 | 無（純粹省掉重複） |
 | 混掃（QR / 1D + `data_matrix`）：QR 的放大加強照開、依候選格式分流 | formats 同時有 DM 和其他格式的 App | `decodeScale: { upscale: 0 }` |
 | `createDecoder()`（拍照模式）每一級多試一次 `max` 灰階 | 拍照模式；最多多花一倍時間（仍受 3 秒預算限制） | `colorMode: 'luminance'` |
+| `lowPass: true`：原尺寸 / 放大的幀先 3×3 平滑 | QR / 1D 與混掃（純 DM 不做）；拍螢幕時大幅改善，實體標籤幾乎無影響 | `lowPass: false` |
 
 ### 修正的 bug（升級就有）
 
@@ -918,6 +927,6 @@ console.log('[scanner] core', VERSION)   // build 時從 package.json 編進 dis
 - `createScaleController(options, roi, behavior)`：第三個參數改成選項物件
   `{ trackFrames, zoomUpscale, skipSameWidth, upDwellFrames }`；**傳數字仍相容**（= `trackFrames`）。
 - `DecodeOutput.locatedFormats`（新）：與 `located` 一一對應的候選格式。
-- `DecodeRequest.gray`（新）：`'luminance' | 'max'`。
+- `DecodeRequest.gray`（新）：`'luminance' | 'max'`；`DecodeRequest.blur`（新）：主幀先 3×3 平滑。
 - `FramePlan.level` 多了 `'up'`。
 

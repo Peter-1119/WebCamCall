@@ -165,6 +165,15 @@ export interface ScannerOptions {
    * 實測青色標籤上的 QR（黃色照明）：亮度把 QR 的靜區判成黑，12 MP 原圖都解不出；`max` 才解得出。
    */
   readonly colorMode?: ColorMode
+  /**
+   * 原尺寸 / 放大的幀先做 3×3 平滑再解碼，預設 `true`。**只對 wasm 後端有效**；只有 `data_matrix` 時不做（點陣流程不變）。
+   *
+   * 為什麼：拍螢幕（或高解析度的網點印刷）時，相機靠近就會把螢幕像素之間的縫隙拍成一層細網格，比 QR 模組還細，
+   * zxing 的二值化會把每個模組切碎。縮小的幀本身就有區域平均、不需要；所以只在縮放比 ≥ 0.9 的幀做。
+   * 實測 iPad 近拍螢幕影片（QR 6 px/模組）：命中 52 → 131 / 188 幀、首次確認 2.8 s → 1.7 s；
+   * 一般印刷小碼（2.5 px/模組）合成測試沒有退步。
+   */
+  readonly lowPass?: boolean
 }
 
 /** 見 {@link ScannerOptions.colorMode}。 */
@@ -186,5 +195,5 @@ export type ResolvedScannerOptions = Required<Omit<ScannerOptions, 'camera' | 'w
 /** `updateOptions()` 允許的欄位。 */
 export type HotUpdatableOptions = Pick<
   ScannerOptions,
-  'formats' | 'roi' | 'targetFps' | 'debounceFrames' | 'rescanDelayMs' | 'multi' | 'decodeScale' | 'dotted' | 'colorMode'
+  'formats' | 'roi' | 'targetFps' | 'debounceFrames' | 'rescanDelayMs' | 'multi' | 'decodeScale' | 'dotted' | 'colorMode' | 'lowPass'
 >

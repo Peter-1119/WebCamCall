@@ -60,6 +60,8 @@ export type WorkerRequest =
       readonly aux?: { readonly source: DecodeSource; readonly variants: readonly DottedVariant[]; readonly maxMs: number }
       /** 主幀的灰階算法；沒給 = 亮度。 */
       readonly gray?: 'max'
+      /** 主幀灰階先做 3×3 平滑（抹掉拍螢幕的像素網格）。 */
+      readonly blur?: true
     }
   | { readonly type: 'dispose' }
 

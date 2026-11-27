@@ -23,6 +23,7 @@ export function resolveOptions(options: ScannerOptions = {}): ResolvedScannerOpt
     emitStats: options.emitStats ?? false,
     dotted: options.dotted ?? 'auto',
     colorMode: options.colorMode ?? 'auto',
+    lowPass: options.lowPass ?? true,
     camera: {
       facingMode: camera.facingMode ?? 'environment',
       idealWidth: camera.idealWidth ?? 1920,

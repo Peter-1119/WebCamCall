@@ -10,7 +10,7 @@ import { beforeAll, describe, expect, it } from 'vitest'
 import { prepareZXingModule, readBarcodes } from 'zxing-wasm/reader'
 import type { ReaderOptions, ReadResult, ZXingReaderModule } from 'zxing-wasm/reader'
 import { rgbaToGray } from './morphology'
-import { createPixmapReader, encodeReaderOptions } from './zxing-pixmap'
+import { boxBlur3, createPixmapReader, encodeReaderOptions } from './zxing-pixmap'
 
 const require = createRequire(import.meta.url)
 let zxing: ZXingReaderModule
@@ -95,6 +95,34 @@ describe('zxing-pixmap：與 readBarcodes(ImageData) 一致', () => {
       expect(reader.readRgba(big.data, big.width, big.height, enc).find((r) => r.isValid)?.text).toBe('BIG-ONE')
       expect(reader.readRgba(small.data, small.width, small.height, enc).find((r) => r.isValid)?.text).toBe('SMALL')
     }
+    reader.dispose()
+  })
+})
+
+describe('boxBlur3（lowPass）', () => {
+  it('與參考實作（3×3 平均、邊界 clamp、四捨五入）逐像素一致', () => {
+    for (const [w, h] of [[1, 1], [1, 5], [5, 1], [7, 4], [33, 21]] as const) {
+      const g = new Uint8Array(w * h)
+      let s = w * 31 + h
+      for (let i = 0; i < g.length; i++) g[i] = (s = (s * 1103515245 + 12345) >>> 0) >>> 24
+      const at = (x: number, y: number) => g[Math.min(h - 1, Math.max(0, y)) * w + Math.min(w - 1, Math.max(0, x))]!
+      const expected = Array.from({ length: w * h }, (_, i) => {
+        const x = i % w
+        const y = (i - x) / w
+        let acc = 0
+        for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) acc += at(x + dx, y + dy)
+        return Math.round(acc / 9)
+      })
+      const out = g.slice()
+      boxBlur3(out, w, h, new Uint16Array(w * h))
+      expect(Array.from(out)).toEqual(expected)
+    }
+  })
+
+  it('readRgba(blur) 解得出一般 QR（平滑不破壞 4 px/模組的碼）', () => {
+    const reader = createPixmapReader(zxing)
+    const img = scene(['BLUR-OK'])
+    expect(reader.readRgba(img.data, img.width, img.height, encodeReaderOptions(OPTIONS[0]!), undefined, 'luminance', true).some((r) => r.isValid && r.text === 'BLUR-OK')).toBe(true)
     reader.dispose()
   })
 })

@@ -79,6 +79,28 @@ function rgbaToGrayBoth(rgba: Uint8ClampedArray | Uint8Array, zx: Uint8Array, mo
   }
 }
 
+/**
+ * 3×3 box blur（就地）：先水平再垂直的整數平均，邊界 clamp。`tmp` 長度 ≥ w×h（Uint16，存水平和）。
+ * 用途：拍螢幕時抹掉比 QR 模組還細的像素網格（screen-door / moiré），見 scanner.ts 的 lowPass。
+ */
+export function boxBlur3(g: Uint8Array, w: number, h: number, tmp: Uint16Array): void {
+  for (let y = 0; y < h; y++) {
+    const r = y * w
+    if (w === 1) { tmp[r] = g[r]! * 3; continue }
+    tmp[r] = g[r]! * 2 + g[r + 1]!
+    for (let x = 1; x < w - 1; x++) tmp[r + x] = g[r + x - 1]! + g[r + x]! + g[r + x + 1]!
+    tmp[r + w - 1] = g[r + w - 2]! + g[r + w - 1]! * 2
+  }
+  for (let x = 0; x < w; x++) {
+    for (let y = 0; y < h; y++) {
+      const up = tmp[(y > 0 ? y - 1 : 0) * w + x]!
+      const mid = tmp[y * w + x]!
+      const dn = tmp[(y < h - 1 ? y + 1 : h - 1) * w + x]!
+      g[y * w + x] = ((up + mid + dn) * 7282 + 32768) >> 16 // ÷ 9（7282 / 65536 ≈ 1/9）
+    }
+  }
+}
+
 export interface PixmapReader {
   /** 解 `gray`（w×h 灰階）。同步：模組已載入，不需要 await。 */
   readGray(gray: Uint8Array, width: number, height: number, options: ZXingOptions): ReadResult[]
@@ -86,7 +108,7 @@ export interface PixmapReader {
    * 解 RGBA：直接轉灰階寫進 heap（不經過中間陣列）。
    * `grayOut` 有給就在同一趟順便產生點陣前處理用的灰階（`rgbaToGray` 的係數，與 heap 那份可能差 ±1）。
    */
-  readRgba(rgba: Uint8ClampedArray, width: number, height: number, options: ZXingOptions, grayOut?: Uint8Array, mode?: 'luminance' | 'max'): ReadResult[]
+  readRgba(rgba: Uint8ClampedArray, width: number, height: number, options: ZXingOptions, grayOut?: Uint8Array, mode?: 'luminance' | 'max', blur?: boolean): ReadResult[]
   dispose(): void
 }
 
@@ -94,6 +116,7 @@ export function createPixmapReader(zxing: ZXingReaderModule): PixmapReader {
   const module = zxing as unknown as HeapModule
   let ptr = 0
   let capacity = 0
+  let blurTmp: Uint16Array | undefined
 
   function ensure(n: number): void {
     if (n <= capacity) return
@@ -132,7 +155,7 @@ export function createPixmapReader(zxing: ZXingReaderModule): PixmapReader {
       module.HEAPU8.set(n === gray.length ? gray : gray.subarray(0, n), ptr)
       return run(width, height, options)
     },
-    readRgba(rgba, width, height, options, grayOut, mode = 'luminance') {
+    readRgba(rgba, width, height, options, grayOut, mode = 'luminance', blur = false) {
       const n = width * height
       ensure(n)
       const heap = module.HEAPU8.subarray(ptr, ptr + n)
@@ -142,6 +165,11 @@ export function createPixmapReader(zxing: ZXingReaderModule): PixmapReader {
         if (grayOut) for (let i = 0, j = 0; i < n; i++, j += 4) grayOut[i] = (rgba[j]! * 77 + rgba[j + 1]! * 150 + rgba[j + 2]! * 29) >> 8
       } else if (grayOut) rgbaToGrayBoth(rgba, heap, grayOut, n)
       else rgbaToGrayInto(rgba, heap, n)
+      // 只動送給 zxing 的那份（heap）；點陣前處理的 grayOut 不受影響
+      if (blur) {
+        if (!blurTmp || blurTmp.length < n) blurTmp = new Uint16Array(n)
+        boxBlur3(heap, width, height, blurTmp)
+      }
       return run(width, height, options)
     },
     dispose() {

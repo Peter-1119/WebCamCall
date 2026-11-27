@@ -111,6 +111,18 @@ function cropResize(gray, w, h, crop, targetWidth) {
   return { gray: out, w: tw, h: th, scale }
 }
 
+/** 3×3 box blur（與 zxing-pixmap.ts 的 boxBlur3 相同：邊界 clamp、四捨五入） */
+function blur3(g, w, h) {
+  const o = new Uint8Array(w * h)
+  const at = (x, y) => g[Math.min(h - 1, Math.max(0, y)) * w + Math.min(w - 1, Math.max(0, x))]
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let acc = 0
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) acc += at(x + dx, y + dy)
+    o[y * w + x] = Math.round(acc / 9)
+  }
+  return o
+}
+
 const toImage = (p, plan, lv) => ({ x: plan.crop.x + p.x / lv.scale, y: plan.crop.y + p.y / lv.scale })
 const quadOf = (r, plan, lv) => [toImage(r.position.topLeft, plan, lv), toImage(r.position.topRight, plan, lv), toImage(r.position.bottomRight, plan, lv), toImage(r.position.bottomLeft, plan, lv)]
 const quadWidth = (q) => Math.max(q[0].x, q[1].x, q[2].x, q[3].x) - Math.min(q[0].x, q[1].x, q[2].x, q[3].x)
@@ -176,7 +188,9 @@ for (const f of files) {
   const n = lv ? lv.w * lv.h : 0
   if (lv && (!scratch || scratch.a.length !== n)) scratch = { a: new Uint8Array(n), b: new Uint8Array(n) }
 
-  let res = fromAux ? [] : await readBarcodes({ data: grayToRgba(lv.gray), width: lv.w, height: lv.h }, zxOptions(tryHarder, false))
+  // lowPass（與 scanner.ts 相同）：混掃時原尺寸 / 放大的主幀先 3×3 平滑；純 DM 不做。點陣變體仍用未平滑的灰階
+  const mainGray = lv && mixed && !args.includes('--no-lowpass') && lv.scale >= 0.9 ? blur3(lv.gray, lv.w, lv.h) : lv?.gray
+  let res = fromAux ? [] : await readBarcodes({ data: grayToRgba(mainGray), width: lv.w, height: lv.h }, zxOptions(tryHarder, false))
   if (!fromAux) ok = res.find((r) => r.isValid)
   let variant = null
   if (ok && !fromAux) label = 'raw'

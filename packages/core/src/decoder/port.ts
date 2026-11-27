@@ -62,6 +62,8 @@ export interface DecodeRequest {
   }
   /** 主幀送給 zxing 的灰階算法（預設 `'luminance'`）。點陣前處理不受影響。只有 wasm 後端支援。 */
   readonly gray?: GrayMode
+  /** 主幀灰階先做 3×3 平滑（抹掉拍螢幕的像素網格）。只有 wasm 後端支援。 */
+  readonly blur?: boolean
   /** `frame.aux` 要用的變體與預算；沒給就不解 aux（但仍會 close 它）。只有 wasm 後端支援。 */
   readonly aux?: { readonly variants: readonly DottedVariant[]; readonly maxMs: number }
 }

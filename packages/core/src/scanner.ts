@@ -42,6 +42,8 @@ function percentile(sorted: number[], p: number): number {
  * 掃描器門面：把狀態機、相機、幀來源、裁切縮放、解碼器、debounce 接起來。
  * 各模組的細節見各自檔案；這裡只負責生命週期與事件。
  */
+/** lowPass 只在縮放比 ≥ 這個值的幀做：縮小時的區域平均本身就是低通，再平滑會傷到小碼（2.5 px/模組 30 → 24/30）。 */
+const LOWPASS_MIN_SCALE = 0.9
 /** 混掃（QR / 1D + DM）時放大級只停幾幀：放大幀不跑點陣處理，停滿 5 幀會讓 DM 影片命中 52 → 42。 */
 const MIXED_UP_DWELL_FRAMES = 2
 /** 點陣模式：找到位置後，追蹤裁切連續幾幀沒解出才放掉。 */
@@ -194,6 +196,8 @@ export const createScanner: CreateScanner = (video, options = {}) => {
         // 候選放大幀沿用找到候選那一幀的灰階（候選常常只在 max 下才定位得到，換回亮度就解不出）
         gray = plan.level === 'zoom' ? colorCycler.current : colorCycler.next()
         if (gray === 'max') request = { ...request, gray }
+        // 原尺寸 / 放大的幀先平滑（拍螢幕的像素網格）；縮小的幀已經有區域平均。純 DM 不做（點陣流程不變）
+        if (opts.lowPass && frame.scale >= LOWPASS_MIN_SCALE && !(dottedEnabled() && !hasNonDm())) request = { ...request, blur: true }
       }
       if (dottedWasm) {
         if (plan.aux) request = { ...request, aux: { variants: cropVariants(plan.aux.symbolWidth), maxMs: DOTTED_CROP_BUDGET_MS } }
@@ -479,6 +483,7 @@ export const createScanner: CreateScanner = (video, options = {}) => {
         ...(patch.decodeScale !== undefined ? { decodeScale: { ...opts.decodeScale, ...patch.decodeScale } } : {}),
         ...(patch.dotted !== undefined ? { dotted: patch.dotted } : {}),
         ...(patch.colorMode !== undefined ? { colorMode: patch.colorMode } : {}),
+        ...(patch.lowPass !== undefined ? { lowPass: patch.lowPass } : {}),
       }
       const roiChanged = next.roi !== opts.roi
       const scaleChanged = next.decodeScale !== opts.decodeScale

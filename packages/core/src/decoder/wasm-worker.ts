@@ -249,7 +249,7 @@ async function handleDecode(req: Extract<WorkerRequest, { type: 'decode' }>) {
     // 點陣 / 定位要用灰階：寫進 heap 時順便留一份；一般 QR / 1D 直接寫進 heap，不留
     const needGray = !!(req.dotted?.length || req.locate)
     if (needGray && (!grayBuf || grayBuf.length !== n)) grayBuf = new Uint8Array(n)
-    let raw = zx.readRgba(image.data, image.width, image.height, enc, needGray ? grayBuf : undefined, req.gray ?? 'luminance')
+    let raw = zx.readRgba(image.data, image.width, image.height, enc, needGray ? grayBuf : undefined, req.gray ?? 'luminance', req.blur === true)
     let dottedHit = false
 
     // 點陣式（DPM）第二次嘗試：正常解不出時，膨脹圓點成方塊再解。

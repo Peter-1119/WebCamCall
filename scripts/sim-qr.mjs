@@ -147,6 +147,28 @@ function yuv420(img) {
   return { ...img, data: out }
 }
 const useYuv = args.includes('--yuv420')
+/**
+ * 實驗：低通（box blur，半徑 BLUR）抹掉拍螢幕時的像素網格（screen-door / moiré）。
+ * --blur-alt：只在奇數幀做（與原圖交替），看「多一個變體」而非「全換」的效果。
+ */
+// 預設與 core 的 lowPass: true 相同（半徑 1、縮放比 ≥ 0.9 的幀）；--no-lowpass 關閉
+const BLUR = args.includes('--no-lowpass') ? 0 : Number(opt('blur', '1'))
+const BLUR_ALT = args.includes('--blur-alt')
+/** 只在解碼影像縮放比 ≥ 這個值時模糊（縮小時的區域平均本身就是低通）。 */
+const BLUR_MIN_SCALE = Number(opt('blur-min-scale', '0.9'))
+function boxBlurRgba(rgba, w, h, r) {
+  const n = w * h, a = new Float32Array(n), t = new Float32Array(n)
+  for (let i = 0; i < n; i++) a[i] = rgba[i * 4]
+  for (let y = 0; y < h; y++) { let acc = 0; const row = y * w
+    for (let x = -r; x <= r; x++) acc += a[row + Math.min(w - 1, Math.max(0, x))]
+    for (let x = 0; x < w; x++) { t[row + x] = acc / (2 * r + 1); acc += a[row + Math.min(w - 1, x + r + 1)] - a[row + Math.max(0, x - r)] } }
+  const o = new Uint8ClampedArray(rgba.length)
+  for (let x = 0; x < w; x++) { let acc = 0
+    for (let y = -r; y <= r; y++) acc += t[Math.min(h - 1, Math.max(0, y)) * w + x]
+    for (let y = 0; y < h; y++) { const v = acc / (2 * r + 1), j = (y * w + x) * 4; o[j] = o[j + 1] = o[j + 2] = v; o[j + 3] = 255
+      acc += t[Math.min(h - 1, y + r + 1) * w + x] - t[Math.max(0, y - r) * w + x] } }
+  return o
+}
 const maxAs = opt('max-as', 'max')
 
 // ---------- 場景 ----------
@@ -241,7 +263,9 @@ for (const sc of scenes) {
     const tw = Math.max(1, Math.round(plan.crop.width * s)), th = Math.max(1, Math.round(plan.crop.height * s))
     const t0 = performance.now()
     const rgba = cropResize(img, plan.crop, tw, th)
-    const res = await readBarcodes({ data: toGrayRgba(rgba, gray === 'max' ? maxAs : gray, tw, th), width: tw, height: th }, zx(plan.level !== 'base'))
+    let grayImg = toGrayRgba(rgba, gray === 'max' ? maxAs : gray, tw, th)
+    if (BLUR > 0 && (!BLUR_ALT || fi % 2 === 1) && tw / plan.crop.width >= BLUR_MIN_SCALE) grayImg = boxBlurRgba(grayImg, tw, th, BLUR)
+    const res = await readBarcodes({ data: grayImg, width: tw, height: th }, zx(plan.level !== 'base'))
     totals.ms += performance.now() - t0
     totals.frames++
     const sx = tw / plan.crop.width
@@ -280,6 +304,6 @@ for (const sc of scenes) {
 }
 if (verbose) console.log(rows.join('\n'))
 console.log(
-  `color=${colorMode} upscale=${upscale}  scenes ${totals.scenes}  confirmed ${totals.confirmed}  any-hit ${totals.anyHit}  hit-frames ${totals.hitFrames}/${totals.frames}` +
+  `color=${colorMode} upscale=${upscale} lowpass=${BLUR ? `r${BLUR}@${BLUR_MIN_SCALE}` : 'off'}  scenes ${totals.scenes}  confirmed ${totals.confirmed}  any-hit ${totals.anyHit}  hit-frames ${totals.hitFrames}/${totals.frames}` +
     `  mean confirm frame ${totals.confirmed ? (totals.firstSum / totals.confirmed).toFixed(1) : '-'}  ${(totals.ms / totals.frames).toFixed(1)} ms/幀(Node)`,
 )

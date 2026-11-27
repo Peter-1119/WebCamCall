@@ -283,6 +283,7 @@ export async function createWasmDecoder(options: WasmOptions, deps: WasmDecoderD
           ...(request.locate ? { locate: request.locate } : {}),
           ...(aux ? { aux } : {}),
           ...(request.gray === 'max' ? { gray: 'max' as const } : {}),
+          ...(request.blur ? { blur: true as const } : {}),
         },
         transfer,
       )
