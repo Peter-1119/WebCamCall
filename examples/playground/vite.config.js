@@ -8,7 +8,11 @@ const src = (p) => fileURLToPath(new URL(p, import.meta.url))
 
 // 版本號：git 短碼 + build 時間，顯示在頁面上，確認手機拿到的是不是最新版
 let gitHash = 'nogit'
-try { gitHash = execSync('git rev-parse --short HEAD').toString().trim() } catch {}
+try {
+  gitHash = execSync('git rev-parse --short HEAD').toString().trim()
+  // 有沒 commit 的改動時標 +dirty：hash 對不上實際內容，上版前要先 commit
+  if (execSync('git status --porcelain').toString().trim()) gitHash += '+dirty'
+} catch {}
 const buildStamp = `${gitHash} ${new Date().toLocaleString('sv-SE', { timeZone: 'Asia/Taipei' }).slice(0, 16)}`
 
 // PLAYGROUND_HTTP=1 時不開 HTTPS：http://localhost 本身就是 secure context，
