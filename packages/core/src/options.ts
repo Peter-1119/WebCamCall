@@ -5,6 +5,7 @@ export const DEFAULT_DECODE_SCALE: Required<DecodeScaleOptions> = {
   ladder: [960, 1280, 0],
   escalateAfterFrames: 5,
   zoomToCandidate: true,
+  upscale: 3,
 }
 
 /** 套用預設值。所有預設值集中在這裡，TSDoc 上寫的數字以此為準。 */
@@ -21,6 +22,7 @@ export function resolveOptions(options: ScannerOptions = {}): ResolvedScannerOpt
     multi: options.multi ?? false,
     emitStats: options.emitStats ?? false,
     dotted: options.dotted ?? 'auto',
+    colorMode: options.colorMode ?? 'auto',
     camera: {
       facingMode: camera.facingMode ?? 'environment',
       idealWidth: camera.idealWidth ?? 1920,

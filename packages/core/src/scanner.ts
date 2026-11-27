@@ -6,6 +6,8 @@ import { createFrameSource } from './camera/frame-source'
 import type { FrameMeta, FrameSource } from './camera/frame-source'
 import { createScaleController } from './camera/scale-controller'
 import type { ScaleController } from './camera/scale-controller'
+import { createColorCycler } from './decoder/color'
+import type { GrayMode } from './decoder/color'
 import { createDebouncer } from './decoder/debounce'
 import { createDottedCycler, kernelFromSymbolWidth } from './decoder/morphology'
 import type { DottedVariant } from './decoder/morphology'
@@ -78,9 +80,15 @@ export const createScanner: CreateScanner = (video, options = {}) => {
   const debouncer = createDebouncer({ debounceFrames: opts.debounceFrames, rescanDelayMs: opts.rescanDelayMs })
   const dottedEnabled = () => (opts.dotted === 'auto' ? opts.formats.includes('data_matrix') : opts.dotted)
   // 點陣模式才開追蹤（交替出「追蹤裁切」幀）；一般 QR / 1D 的每幀流程完全不變
-  const makeScale = () => createScaleController(opts.decodeScale, opts.roi, dottedEnabled() ? DOTTED_TRACK_FRAMES : 0)
+  // 點陣模式：不開放大級、候選裁切不放大、不跳過重複級距（膨脹核與成本都依原尺寸調校；
+  // 實測跳過「1280 = 全解析度」那一級會讓 DM 影片命中 70 → 51，全解析度幀對遠拍 DM 很重要）
+  const makeScale = () =>
+    dottedEnabled()
+      ? createScaleController({ ...opts.decodeScale, upscale: 0 }, opts.roi, DOTTED_TRACK_FRAMES, false, false)
+      : createScaleController(opts.decodeScale, opts.roi, 0)
   let scale: ScaleController = makeScale()
   const dottedCycler = createDottedCycler()
+  const colorCycler = createColorCycler(() => opts.colorMode)
   /** 上一幀定位到的候選寬度（影像座標 px），用來估膨脹核；沒有就盲目輪替。 */
   let lastLocatedWidth: number | null = null
 
@@ -136,6 +144,7 @@ export const createScanner: CreateScanner = (video, options = {}) => {
     debouncer.reset()
     scale.reset()
     dottedCycler.reset()
+    colorCycler.reset()
     lastLocatedWidth = null
   }
 
@@ -159,6 +168,7 @@ export const createScanner: CreateScanner = (video, options = {}) => {
     let out: Awaited<ReturnType<DecoderPort['decode']>>
     let frameId: number
     let dotted: ReturnType<typeof dottedCycler.next> | null = null
+    let gray: GrayMode | null = null
     try {
       const dottedWasm = dottedEnabled() && p.backend === 'wasm'
       const frame = await grabber.grab(video, plan.crop, plan.targetWidth, meta.timestamp, dottedWasm ? plan.aux?.crop : undefined)
@@ -168,6 +178,10 @@ export const createScanner: CreateScanner = (video, options = {}) => {
       // - 整幀：每幀一個膨脹變體（上一幀有定位框就用它的寬度估核，否則輪替）+ 沒結果時跑點密度定位
       // - 候選放大幀（zoom，原尺寸小圖）：一次試一組帽濾波變體，小圖便宜
       let request: DecodeRequest = { formats: opts.formats, multi: opts.multi, tryHarder: plan.level !== 'base' }
+      if (p.backend === 'wasm') {
+        gray = colorCycler.next()
+        if (gray === 'max') request = { ...request, gray }
+      }
       if (dottedWasm) {
         if (plan.aux) request = { ...request, aux: { variants: cropVariants(plan.aux.symbolWidth), maxMs: DOTTED_CROP_BUDGET_MS } }
         if (plan.level === 'zoom') {
@@ -193,6 +207,8 @@ export const createScanner: CreateScanner = (video, options = {}) => {
     }
 
     decodeTimes.push(out.decodeMs)
+    // aux 命中是追蹤裁切（亮度）解出的，不代表這個灰階模式有效
+    if (gray) colorCycler.report(gray, out.results.length > 0 && !out.fromAux)
     if (dotted) {
       // 只有「整幀的這個變體」命中才記住（sticky）。aux / 就地候選裁切的命中用的是裁切變體（帶 hat），
       // 記到整幀輪替器上會把它鎖在一個根本沒被試過、或沒有命中的變體上（與 sim-live.mjs 一致）。
@@ -410,6 +426,7 @@ export const createScanner: CreateScanner = (video, options = {}) => {
       if (myGen !== generation) return
       scale.reset()
       debouncer.reset()
+      colorCycler.reset()
       const s = attachSource()
       sm.transition('scanning', 'switchCamera')
       if (wasPaused) {
@@ -439,12 +456,14 @@ export const createScanner: CreateScanner = (video, options = {}) => {
         ...(patch.multi !== undefined ? { multi: patch.multi } : {}),
         ...(patch.decodeScale !== undefined ? { decodeScale: { ...opts.decodeScale, ...patch.decodeScale } } : {}),
         ...(patch.dotted !== undefined ? { dotted: patch.dotted } : {}),
+        ...(patch.colorMode !== undefined ? { colorMode: patch.colorMode } : {}),
       }
       const roiChanged = next.roi !== opts.roi
       const scaleChanged = next.decodeScale !== opts.decodeScale
       const dottedBefore = dottedEnabled()
       opts = next
       if (roiChanged || scaleChanged || dottedEnabled() !== dottedBefore) scale = makeScale()
+      if (patch.colorMode !== undefined) colorCycler.reset()
       debouncer.update({ debounceFrames: opts.debounceFrames, rescanDelayMs: opts.rescanDelayMs })
       source?.setTargetFps(opts.targetFps)
     },

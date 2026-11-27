@@ -54,6 +54,17 @@ function rgbaToGrayInto(rgba: Uint8ClampedArray | Uint8Array, out: Uint8Array, n
   for (let i = 0, j = 0; i < n; i++, j += 4) out[i] = (306 * rgba[j]! + 601 * rgba[j + 1]! + 117 * rgba[j + 2]! + 512) >> 10
 }
 
+/** RGBA → `max(R, G, B)`：黑墨在任何彩色底上都是「最暗」，彩色底至少有一個通道亮（見 color.ts）。 */
+function rgbaToMaxInto(rgba: Uint8ClampedArray | Uint8Array, out: Uint8Array, n: number): void {
+  for (let i = 0, j = 0; i < n; i++, j += 4) {
+    const r = rgba[j]!
+    const g = rgba[j + 1]!
+    const b = rgba[j + 2]!
+    const m = r > g ? r : g
+    out[i] = m > b ? m : b
+  }
+}
+
 /**
  * 同一趟同時寫兩份灰階：`zx` 用 zxing 的係數（解碼結果與 `readBarcodes(ImageData)` 逐位元相同），
  * `morph` 用 morphology.ts `rgbaToGray` 的係數（點陣前處理的調校基準）。
@@ -75,7 +86,7 @@ export interface PixmapReader {
    * 解 RGBA：直接轉灰階寫進 heap（不經過中間陣列）。
    * `grayOut` 有給就在同一趟順便產生點陣前處理用的灰階（`rgbaToGray` 的係數，與 heap 那份可能差 ±1）。
    */
-  readRgba(rgba: Uint8ClampedArray, width: number, height: number, options: ZXingOptions, grayOut?: Uint8Array): ReadResult[]
+  readRgba(rgba: Uint8ClampedArray, width: number, height: number, options: ZXingOptions, grayOut?: Uint8Array, mode?: 'luminance' | 'max'): ReadResult[]
   dispose(): void
 }
 
@@ -121,11 +132,15 @@ export function createPixmapReader(zxing: ZXingReaderModule): PixmapReader {
       module.HEAPU8.set(n === gray.length ? gray : gray.subarray(0, n), ptr)
       return run(width, height, options)
     },
-    readRgba(rgba, width, height, options, grayOut) {
+    readRgba(rgba, width, height, options, grayOut, mode = 'luminance') {
       const n = width * height
       ensure(n)
       const heap = module.HEAPU8.subarray(ptr, ptr + n)
-      if (grayOut) rgbaToGrayBoth(rgba, heap, grayOut, n)
+      if (mode === 'max') {
+        rgbaToMaxInto(rgba, heap, n)
+        // 點陣前處理一律用亮度（調校基準），另算一份
+        if (grayOut) for (let i = 0, j = 0; i < n; i++, j += 4) grayOut[i] = (rgba[j]! * 77 + rgba[j + 1]! * 150 + rgba[j + 2]! * 29) >> 8
+      } else if (grayOut) rgbaToGrayBoth(rgba, heap, grayOut, n)
       else rgbaToGrayInto(rgba, heap, n)
       return run(width, height, options)
     },

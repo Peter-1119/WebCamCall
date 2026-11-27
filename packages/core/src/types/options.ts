@@ -67,7 +67,10 @@ export interface WasmOptions {
  *    （見 `Candidate` 無 `text` 的情況），下一幀直接對該區域做全解析度局部裁切。
  *    **只有 wasm 後端支援**，native 的 BarcodeDetector 不會回報定位失敗。
  *
- * 全部關掉（固定降採樣）：`{ base: 640, ladder: [], zoomToCandidate: false }`。
+ * 4. **放大級**（`upscale`）：階梯最後多一級，把 ROI **中央** `1/upscale` 的區塊放大 `upscale` 倍再解
+ *    （GPU 縮放，像素量與整個 ROI 相同）；候選放大的裁切也一併放大。給「每模組 < 2.5 px」的小碼用。
+ *
+ * 全部關掉（固定降採樣）：`{ base: 640, ladder: [], zoomToCandidate: false, upscale: 0 }`。
  */
 export interface DecodeScaleOptions {
   /** 基準寬度（px，保持比例），預設 `640`。`0` = 不降採樣。 */
@@ -78,6 +81,14 @@ export interface DecodeScaleOptions {
   readonly escalateAfterFrames?: number
   /** 對「找到位置但解不出」的候選做全解析度局部裁切，預設 `true`。 */
   readonly zoomToCandidate?: boolean
+  /**
+   * 放大倍數，預設 `3`（`0` / `1` = 關閉）。開啟時階梯最後多一級：ROI 中央 `1/upscale` 的區塊放大後解碼；
+   * 候選放大的裁切也放大這個倍數。**點陣 DM 模式（`dotted`）不開**——膨脹核與成本依原尺寸調校。
+   * 與實際輸出寬度相同的級距會被跳過（1080 寬的幀上 1280 = 全解析度），所以放大級不會讓一輪變長。
+   * 合成測試：每模組 1.75 → 1.25 px（銳利）、2.5 → 2 px（輕微模糊）即可解。
+   * 放大的平滑品質依瀏覽器 `imageSmoothingQuality` 實作而定，**需實機驗證**。
+   */
+  readonly upscale?: number
 }
 
 /**
@@ -103,7 +114,7 @@ export interface ScannerOptions {
   readonly roi?: Roi | null
   /**
    * 解碼解析度策略。見 {@link DecodeScaleOptions}。
-   * 預設：基準 640、階梯 `[960, 1280, 0]`、5 幀無結果升級、開啟候選放大。
+   * 預設：基準 640、階梯 `[960, 1280, 0]`、5 幀無結果升級、開啟候選放大、放大級 ×3（點陣模式不開）。
    */
   readonly decodeScale?: DecodeScaleOptions
   /**
@@ -137,7 +148,21 @@ export interface ScannerOptions {
    * 預設 `'auto'`：`formats` 含 `data_matrix` 時開啟。實測 PCB 金面鑽孔 DM：關閉 0/3 解出，開啟 3/3。
    */
   readonly dotted?: boolean | 'auto'
+  /**
+   * 送給解碼器的灰階怎麼算，預設 `'auto'`。**只對 wasm 後端有效**（BarcodeDetector 不開放這一層）。
+   *
+   * - `'luminance'`：BT.601 亮度（一般做法）。
+   * - `'max'`：`max(R, G, B)`。**黑墨印在彩色底**（青色 / 黃色標籤、彩色照明）時對比遠好於亮度；
+   *   但**彩色墨印在白底**時會讓墨消失。
+   * - `'auto'`：沒結果時逐幀交替兩種，解出就鎖定該模式（連續 6 幀沒結果才放掉）。每幀仍只解一次，不增加成本。
+   *
+   * 實測青色標籤上的 QR（黃色照明）：亮度把 QR 的靜區判成黑，12 MP 原圖都解不出；`max` 才解得出。
+   */
+  readonly colorMode?: ColorMode
 }
+
+/** 見 {@link ScannerOptions.colorMode}。 */
+export type ColorMode = 'auto' | 'luminance' | 'max'
 
 /**
  * 套用預設值後的設定，`scanner.options` 回傳的是這個。
@@ -155,5 +180,5 @@ export type ResolvedScannerOptions = Required<Omit<ScannerOptions, 'camera' | 'w
 /** `updateOptions()` 允許的欄位。 */
 export type HotUpdatableOptions = Pick<
   ScannerOptions,
-  'formats' | 'roi' | 'targetFps' | 'debounceFrames' | 'rescanDelayMs' | 'multi' | 'decodeScale' | 'dotted'
+  'formats' | 'roi' | 'targetFps' | 'debounceFrames' | 'rescanDelayMs' | 'multi' | 'decodeScale' | 'dotted' | 'colorMode'
 >

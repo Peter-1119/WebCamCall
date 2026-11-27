@@ -63,10 +63,14 @@ export function createFrameGrabber() {
   }
 
   async function draw(slot: typeof main, video: HTMLVideoElement, crop: Rect, targetWidth: number) {
-    const scale = targetWidth > 0 && targetWidth < crop.width ? targetWidth / crop.width : 1
+    // targetWidth：0 = 原尺寸；< crop.width 縮小；> crop.width 放大（ScaleController 的放大級 / 候選放大）
+    const scale = targetWidth > 0 ? targetWidth / crop.width : 1
     const dw = Math.max(1, Math.round(crop.width * scale))
     const dh = Math.max(1, Math.round(crop.height * scale))
     const c = ensureCanvas(slot, dw, dh)
+    // 放大時要平滑插值（預設 'low' 在部分瀏覽器接近最近鄰）；縮小維持預設，不多付成本
+    c.imageSmoothingEnabled = true
+    c.imageSmoothingQuality = scale > 1 ? 'high' : 'low'
     c.drawImage(video, crop.x, crop.y, crop.width, crop.height, 0, 0, dw, dh)
     const bitmap =
       'transferToImageBitmap' in slot.canvas!

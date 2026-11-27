@@ -102,7 +102,8 @@ const quadWidth = (q) => Math.max(q[0].x, q[1].x, q[2].x, q[3].x) - Math.min(q[0
 
 const cycler = createDottedCycler()
 const files = readdirSync(dir).filter((f) => f.toLowerCase().endsWith('.png')).sort()
-const scale = createScaleController(DEFAULT_DECODE_SCALE, roi, trackOn ? DOTTED_TRACK_FRAMES : 0)
+// 與 scanner.ts 相同：點陣模式不開放大級、候選裁切不放大
+const scale = dottedOn ? createScaleController({ ...DEFAULT_DECODE_SCALE, upscale: 0 }, roi, trackOn ? DOTTED_TRACK_FRAMES : 0, false, false) : createScaleController(DEFAULT_DECODE_SCALE, roi, 0)
 const rows = []
 let scratch = null
 let lastLocatedWidth = null

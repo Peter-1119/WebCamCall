@@ -4,7 +4,8 @@ import { DEFAULT_DECODE_SCALE } from '../options'
 import { createScaleController } from './scale-controller'
 
 const image = { width: 1920, height: 1080 }
-const opts = { ...DEFAULT_DECODE_SCALE, escalateAfterFrames: 3 }
+// 基準情境不開放大級（放大級另有專門測試）
+const opts = { ...DEFAULT_DECODE_SCALE, escalateAfterFrames: 3, upscale: 0 }
 
 describe('scale controller', () => {
   it('starts at base with full-frame crop when roi is null', () => {
@@ -59,6 +60,84 @@ describe('scale controller', () => {
     expect(zoom.crop).toEqual({ x: 875, y: 475, width: 150, height: 150 })
     const next = sc.plan(image)
     expect(next.level).toBe('base')
+  })
+
+  it('a zoom frame that only re-locates the candidate does not queue another zoom (no livelock)', () => {
+    const sc = createScaleController(opts, null)
+    const quad = rectToQuad({ x: 900, y: 500, width: 100, height: 100 })
+    const levels: (string | number)[] = []
+    // 每一幀（含放大幀）都回報「找到位置但解不出」：原本會變成每幀都是放大幀，階梯永遠升不上去
+    for (let i = 0; i < 12; i++) {
+      levels.push(sc.plan(image).level)
+      sc.report('located', image, quad)
+    }
+    expect(levels.filter((l) => l === 'zoom').length).toBeLessThanOrEqual(6)
+    expect(levels.some((l) => typeof l === 'number')).toBe(true) // 階梯有往上升
+    expect(levels.slice(0, 4)).toEqual(['base', 'zoom', 'base', 'zoom']) // 整幀與放大交替，不是連續放大
+  })
+
+  it('upscale: 階梯最後多一級，ROI 中央 1/f 區塊放大 f 倍', () => {
+    const sc = createScaleController({ ...opts, upscale: 2 }, { x: 0, y: 0, width: 1, height: 1 })
+    const levels: (string | number)[] = []
+    let up: ReturnType<typeof sc.plan> | undefined
+    for (let i = 0; i < 15; i++) {
+      const p = sc.plan(image)
+      levels.push(p.level)
+      if (p.level === 'up') up = p
+      sc.report('none', image)
+    }
+    expect(levels.slice(0, 15)).toEqual(['base', 'base', 'base', 1, 1, 1, 2, 2, 2, 3, 3, 3, 'up', 'up', 'up'])
+    expect(up!.crop).toEqual({ x: 480, y: 270, width: 960, height: 540 })
+    expect(up!.targetWidth).toBe(1920)
+  })
+
+  it('upscale: 候選放大裁切也放大；zoomUpscale=false（點陣模式）維持原尺寸', () => {
+    const quad = rectToQuad({ x: 900, y: 500, width: 100, height: 100 })
+    const a = createScaleController({ ...opts, upscale: 3 }, null)
+    a.report('located', image, quad)
+    const za = a.plan(image)
+    expect(za.level).toBe('zoom')
+    expect(za.targetWidth).toBe(450) // 150 × 3
+    const b = createScaleController({ ...opts, upscale: 3 }, null, 10, false)
+    b.report('located', image, quad)
+    expect(b.plan(image).targetWidth).toBe(0)
+  })
+
+  it('upscale 0：沒有放大級，候選裁切原尺寸', () => {
+    const sc = createScaleController({ ...opts, upscale: 0 }, null)
+    sc.report('located', image, rectToQuad({ x: 900, y: 500, width: 100, height: 100 }))
+    expect(sc.plan(image).targetWidth).toBe(0)
+    for (let i = 0; i < 30; i++) {
+      expect(sc.plan(image).level).not.toBe('up')
+      sc.report('none', image)
+    }
+  })
+
+  it('放大幀解出 → 下一幀繼續放大同一處（debounce 才湊得到連續幀）；解不出就回到階梯', () => {
+    const sc = createScaleController(opts, null)
+    const quad = rectToQuad({ x: 900, y: 500, width: 100, height: 100 })
+    sc.report('located', image, quad) // 整幀找到位置
+    expect(sc.plan(image).level).toBe('zoom')
+    sc.report('decoded', image, quad) // 放大幀解出
+    expect(sc.plan(image).level).toBe('zoom') // 繼續放大
+    sc.report('decoded', image, quad)
+    expect(sc.plan(image).level).toBe('zoom')
+    sc.report('none', image) // 碼離開
+    expect(sc.plan(image).level).toBe('base')
+    sc.report('decoded', image, quad) // 整幀解出不排放大
+    expect(sc.plan(image).level).toBe('base')
+  })
+
+  it('跳過實際輸出寬度相同的級距（1080 寬的幀上 1280 = 全解析度）', () => {
+    const narrow = { width: 1080, height: 1920 }
+    const sc = createScaleController({ ...opts, upscale: 2 }, null)
+    const levels: (string | number)[] = []
+    for (let i = 0; i < 13; i++) {
+      levels.push(sc.plan(narrow).level)
+      sc.report('none', narrow)
+    }
+    // base(640) → 1(960) → 2(1280 = 全解析度) → 跳過 3(0) → up → 回到 base
+    expect(levels).toEqual(['base', 'base', 'base', 1, 1, 1, 2, 2, 2, 'up', 'up', 'up', 'base'])
   })
 
   it('zoom crop is clamped to the roi', () => {

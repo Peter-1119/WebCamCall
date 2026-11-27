@@ -1,5 +1,6 @@
 import type { GrabbedFrame } from '../camera/frame-grabber'
 import type { BarcodeFormat, DecoderBackend, Quad, Rect } from '../types'
+import type { GrayMode } from './color'
 import type { DottedVariant } from './morphology'
 
 /**
@@ -54,6 +55,8 @@ export interface DecodeRequest {
     /** 影像解析度夠時直接在 Worker 內裁候選再解（見 protocol.ts）。 */
     readonly inPlace?: { readonly variants: readonly DottedVariant[]; readonly maxMs: number }
   }
+  /** 主幀送給 zxing 的灰階算法（預設 `'luminance'`）。點陣前處理不受影響。只有 wasm 後端支援。 */
+  readonly gray?: GrayMode
   /** `frame.aux` 要用的變體與預算；沒給就不解 aux（但仍會 close 它）。只有 wasm 後端支援。 */
   readonly aux?: { readonly variants: readonly DottedVariant[]; readonly maxMs: number }
 }

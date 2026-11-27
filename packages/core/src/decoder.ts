@@ -1,5 +1,6 @@
 import type { GrabbedFrame } from './camera/frame-grabber'
 import { dottedKernels } from './decoder/morphology'
+import type { GrayMode } from './decoder/color'
 import type { DottedVariant } from './decoder/morphology'
 import type { DecodedSymbol, DecodeOutput } from './decoder/port'
 import { createDecoderPort, selectBackend } from './decoder/select'
@@ -38,10 +39,12 @@ export const createDecoder: CreateDecoder = async (options = {}) => {
   const allVariants: DottedVariant[] = []
   if (dottedEnabled) for (const polarity of ['dark', 'light'] as const) for (const kernel of dottedKernels()) allVariants.push({ kernel, polarity })
 
-  const request = (maxMs: number) => ({ formats: opts.formats, multi: opts.multi, tryHarder: true, dotted: allVariants, maxMs })
+  const request = (maxMs: number, gray: GrayMode) => ({ formats: opts.formats, multi: opts.multi, tryHarder: true, dotted: allVariants, maxMs, ...(gray === 'max' ? { gray } : {}) })
+  /** 這次要試哪些灰階：`auto` 兩種都試（亮度先），否則固定。BarcodeDetector 不支援。 */
+  const grayModes: GrayMode[] = backend !== 'wasm' ? ['luminance'] : opts.colorMode === 'auto' ? ['luminance', 'max'] : [opts.colorMode]
 
   /** 對一個區域（crop，原圖座標）以目標寬度解一次。bitmap 由這裡建立、port 負責關閉。 */
-  async function decodeRegion(source: ImageBitmap, crop: Rect, targetWidth: number, timestamp: number, maxMs: number): Promise<DecodeOutput> {
+  async function decodeOnce(source: ImageBitmap, crop: Rect, targetWidth: number, timestamp: number, maxMs: number, gray: GrayMode): Promise<DecodeOutput> {
     const scale = targetWidth > 0 && targetWidth < crop.width ? targetWidth / crop.width : 1
     const bitmap = await createImageBitmap(source, crop.x, crop.y, crop.width, crop.height, {
       resizeWidth: Math.max(1, Math.round(crop.width * scale)),
@@ -56,7 +59,20 @@ export const createDecoder: CreateDecoder = async (options = {}) => {
       frameId: frameId++,
       timestamp,
     }
-    return port.decode(frame, request(maxMs))
+    return port.decode(frame, request(maxMs, gray))
+  }
+
+  /** 對一個區域（crop，原圖座標）以目標寬度解；依序試各灰階模式，解出即停。located 合併回傳。 */
+  async function decodeRegion(source: ImageBitmap, crop: Rect, targetWidth: number, timestamp: number, remaining: () => number): Promise<DecodeOutput> {
+    const located: DecodeOutput['located'][number][] = []
+    let last: DecodeOutput | null = null
+    for (const gray of grayModes) {
+      if (last && remaining() <= 0) break
+      last = await decodeOnce(source, crop, targetWidth, timestamp, remaining(), gray)
+      if (last.results.length) return last
+      located.push(...last.located)
+    }
+    return { ...last!, located }
   }
 
   return {
@@ -77,7 +93,7 @@ export const createDecoder: CreateDecoder = async (options = {}) => {
         outer: for (const width of PHOTO_LADDER) {
           if (width >= full.width && width !== PHOTO_LADDER[0]) continue // 比原圖大的級距沒意義（但至少跑一級）
           if (overBudget()) break
-          const out = await decodeRegion(full, fullRect, width, timestamp, remaining())
+          const out = await decodeRegion(full, fullRect, width, timestamp, remaining)
           if (out.results.length) {
             results = out.results
             break
@@ -89,7 +105,7 @@ export const createDecoder: CreateDecoder = async (options = {}) => {
             if (tried.has(key) || rect.width < 40 || rect.height < 40) continue
             tried.add(key)
             if (overBudget()) break outer
-            const z = await decodeRegion(full, rect, Math.min(rect.width, MAX_CROP_WIDTH), timestamp, remaining())
+            const z = await decodeRegion(full, rect, Math.min(rect.width, MAX_CROP_WIDTH), timestamp, remaining)
             if (z.results.length) {
               results = z.results
               break outer

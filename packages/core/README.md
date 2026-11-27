@@ -305,6 +305,7 @@ interface ScannerOptions {
     ladder?: number[]                  // [960, 1280, 0]
     escalateAfterFrames?: number       // 5
     zoomToCandidate?: boolean          // true
+    upscale?: number                   // 3（0 = 關閉；dotted 模式不開）
   }
   debounceFrames?: number              // 2
   rescanDelayMs?: number               // 1500
@@ -312,12 +313,13 @@ interface ScannerOptions {
   multi?: boolean                      // false
   emitStats?: boolean                  // false
   dotted?: boolean | 'auto'            // 'auto'
+  colorMode?: 'auto' | 'luminance' | 'max' // 'auto'（只對 wasm 有效，見 §11）
 }
 ```
 
 ### 哪些可以熱更新（`updateOptions()`，不重啟相機）
 
-`formats`、`roi`、`targetFps`、`debounceFrames`、`rescanDelayMs`、`multi`、`decodeScale`、`dotted`。
+`formats`、`roi`、`targetFps`、`debounceFrames`、`rescanDelayMs`、`multi`、`decodeScale`、`dotted`、`colorMode`。
 其他（`backend`、`camera`、`wasm`）要 `stop()` 再 `start()`。
 
 ### `backend`
@@ -476,16 +478,25 @@ zxing 對一維（掃線）與二維（定位圖案）是兩套演算法，只�
 
 問題：解碼成本與像素數成正比，但小碼/遠距需要足夠像素（QR 每模組至少 2–3 px）。固定降採樣顧此失彼。
 
-三層策略（由便宜到貴）：
+四層策略（由便宜到貴）：
 
 1. **base**（640）：每幀先縮到這個寬度解。大多數情況一幀就解出。
 2. **ladder**（`[960, 1280, 0]`，`0` = 全解析度）：連續 `escalateAfterFrames`（5）幀沒結果就升一級，到底繞回；解出後停在成功的那級。升級後同時開 zxing 的 `tryHarder`。
-3. **zoomToCandidate**：wasm 回報「找到位置但解不出」時，下一幀對該區域做**全解析度局部裁切**。像素少、資訊足，是遠距小碼的最佳解。
+3. **zoomToCandidate**：wasm 回報「找到位置但解不出」時，下一幀對該區域做局部裁切（並放大 `upscale` 倍）。
+   放大幀解出後會繼續放大同一處，讓 debounce 湊得到連續幀；放大幀只回報候選時不再排放大（避免卡死在解不出的候選上）。
+4. **upscale**（3）：階梯最後多一級，把 ROI **中央 1/3** 放大 3 倍再解（GPU 縮放，像素量與 ROI 相同）。
+   給每模組 < 2.5 px 的小碼；合成測試門檻 1.75 → 1.25 px（銳利）、2.5 → 2 px（輕微模糊）。
+   與實際輸出寬度相同的級距自動跳過（1080 寬的幀上 1280 = 全解析度），所以一輪不會變長。
 
 ```js
-decodeScale: { base: 640, ladder: [960, 1280, 0], escalateAfterFrames: 5, zoomToCandidate: true }
-// 關掉全部（固定降採樣）：{ base: 640, ladder: [], zoomToCandidate: false }
+decodeScale: { base: 640, ladder: [960, 1280, 0], escalateAfterFrames: 5, zoomToCandidate: true, upscale: 3 }
+// 關掉全部（固定降採樣）：{ base: 640, ladder: [], zoomToCandidate: false, upscale: 0 }
 ```
+
+**彩色標籤（`colorMode`）**：黑墨印在彩色底（青色 / 黃色標籤、彩色照明）時，一般的亮度灰階會讓 QR 的「白」比周圍暗，
+靜區被判成黑、定位圖案被破壞——連 12 MP 原圖都解不出。`'auto'`（預設）會在沒結果時逐幀交替「亮度」與 `max(R,G,B)`，
+解出就鎖定該模式；每幀仍只解一次。彩色墨印在白底時 `max` 會讓墨消失，所以不要固定成 `'max'`，除非場景確定。
+實測（青色標籤、黃色照明，1080p）：亮度 0/16 → 放大級 + `max` 8/16（桌機 Chrome）。
 
 一維條碼很細時可把 `base` 提到 800；碼一定很大（例如貼在箱子上）可把 `ladder` 設 `[]` 省事。
 

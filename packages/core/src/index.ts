@@ -19,6 +19,8 @@ export { probeSupport } from './support'
 // 點陣式（DPM）前處理，進階用途 / 除錯
 export { dilateDots, hatFilter, locateDotClusters, stretchContrast, rgbaToGray, grayToRgba, dottedKernels, createDottedCycler, kernelFromSymbolWidth } from './decoder/morphology'
 export type { DottedVariant, DotPolarity } from './decoder/morphology'
+export { createColorCycler } from './decoder/color'
+export type { ColorCycler, GrayMode } from './decoder/color'
 
 // 錯誤
 export { isScannerError } from './errors'

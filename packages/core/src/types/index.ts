@@ -42,6 +42,7 @@ export type {
   ScannerOptions,
   ResolvedScannerOptions,
   HotUpdatableOptions,
+  ColorMode,
 } from './options'
 
 export type {

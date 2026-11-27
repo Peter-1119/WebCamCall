@@ -58,6 +58,8 @@ export type WorkerRequest =
        * 回應的 `fromAux` 標記結果座標屬於哪一張。
        */
       readonly aux?: { readonly source: DecodeSource; readonly variants: readonly DottedVariant[]; readonly maxMs: number }
+      /** 主幀的灰階算法；沒給 = 亮度。 */
+      readonly gray?: 'max'
     }
   | { readonly type: 'dispose' }
 
