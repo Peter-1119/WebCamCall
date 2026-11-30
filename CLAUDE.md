@@ -75,6 +75,10 @@ packages/
   **混掃**（DM + QR/1D）：放大級開但只停 2 幀（停 5 幀 DM 52 → 42）、候選依 `locatedFormats` 分流（QR 放大 / DM 原尺寸 + 變體）、
   放大幀不跑點陣處理。混掃本身就讓兩邊都變差（DM 69 → 54、QR 照片 11 → 8），README 已說明。QR 流程改動用
   `node scripts/sim-qr.mjs --photos pics/IMG_39*.png --synthetic` 評估（鏡射 scanner.ts，改流程要同步改它）。
+- **每幀流程只有一份：`src/frame-pipeline.ts`**（0.4.0）。`createScanner` = 相機 + rVFC + pipeline + 事件；
+  `createFrameScanner` = pipeline + 背壓 + 拉模式結果（相機由 App 管理、可定格重複送同一幀）。
+  `createDecoder` 是單張搜尋、沒有跨幀狀態，**不要推薦當逐幀解碼器**（實測同一張圖 3.0 s vs createFrameScanner 0.9 s）。
+  sim-qr / sim-live 鏡射 pipeline，改 pipeline 要同步改它們。
 - sim-live 對微小擾動與 CPU 負載都敏感（同版本 ±4 幀；機器忙時 40 ms 預算會截斷變體）：比較兩版要跑多個起始幀
   （`files.slice(k)`）看分佈，並配合與路徑無關的指標（oracle 裁切逐變體命中、定位召回）。
 - 狀態機轉移表是 `STATE_TRANSITIONS` 常數，`pause()`/`resume()` 非法狀態同步 throw，

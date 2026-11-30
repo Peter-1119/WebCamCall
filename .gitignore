@@ -8,3 +8,5 @@ public/zxing_reader.wasm
 release/
 examples/playground/public/dm-test/
 Command.bash
+# 其他專案的整合審查與問題回報（本機留存，不進 repo）
+docs/QR_scanner_integration_review.md

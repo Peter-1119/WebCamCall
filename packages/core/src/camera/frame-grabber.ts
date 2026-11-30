@@ -1,4 +1,4 @@
-import type { Rect, Size } from '../types'
+import type { FrameScanSource, Rect, Size } from '../types'
 
 /** 送去解碼的一幀。座標回推需要 `crop` 與 `scale`（見 geometry.ts 的 `toImageSpace`）。 */
 export interface GrabbedFrame {
@@ -22,6 +22,20 @@ export interface AuxCrop {
   readonly bitmap: ImageBitmap
   readonly crop: Rect
   readonly scale: number
+}
+
+/**
+ * 可以抓幀的來源：`<video>`（即時相機）、canvas、ImageBitmap、`<img>`、VideoFrame。
+ * 尺寸用 {@link frameSourceSize} 取得（video 用 videoWidth，img 用 naturalWidth，其餘用 width）。
+ */
+export type FrameInput = FrameScanSource
+
+/** 來源的原始尺寸（影像座標系）。還沒有畫面時回傳 0×0（例如 `<video>` 還沒 loadedmetadata）。 */
+export function frameSourceSize(src: FrameInput): Size {
+  if ('videoWidth' in src) return { width: src.videoWidth, height: src.videoHeight }
+  if ('naturalWidth' in src) return { width: src.naturalWidth, height: src.naturalHeight }
+  if ('displayWidth' in src) return { width: src.displayWidth, height: src.displayHeight }
+  return { width: src.width, height: src.height }
 }
 
 type AnyCanvas = OffscreenCanvas | HTMLCanvasElement
@@ -62,7 +76,7 @@ export function createFrameGrabber() {
     return slot.ctx!
   }
 
-  async function draw(slot: typeof main, video: HTMLVideoElement, crop: Rect, targetWidth: number) {
+  async function draw(slot: typeof main, video: FrameInput, crop: Rect, targetWidth: number) {
     // targetWidth：0 = 原尺寸；< crop.width 縮小；> crop.width 放大（ScaleController 的放大級 / 候選放大）
     const scale = targetWidth > 0 ? targetWidth / crop.width : 1
     const dw = Math.max(1, Math.round(crop.width * scale))
@@ -80,13 +94,13 @@ export function createFrameGrabber() {
   }
 
   async function grab(
-    video: HTMLVideoElement,
+    video: FrameInput,
     crop: Rect,
     targetWidth: number,
     timestamp: number,
     auxCrop?: Rect,
   ): Promise<GrabbedFrame> {
-    const imageSize: Size = { width: video.videoWidth, height: video.videoHeight }
+    const imageSize: Size = frameSourceSize(video)
     const m = await draw(main, video, crop, targetWidth)
     const aux = auxCrop ? await draw(auxC, video, auxCrop, 0) : undefined
     return { ...m, imageSize, frameId: frameId++, timestamp, ...(aux ? { aux } : {}) }

@@ -34,6 +34,7 @@ export const createDecoder: CreateDecoder = async (options = {}) => {
   const port = await createDecoderPort(backend, opts.formats, opts.wasm)
   const dottedEnabled = (opts.dotted === 'auto' ? opts.formats.includes('data_matrix') : opts.dotted) && backend === 'wasm'
   let frameId = 0
+  let disposed = false
 
   /** 所有點陣變體，一次交給 Worker 在同一份像素上依序試（像素只讀回一次）。 */
   const allVariants: DottedVariant[] = []
@@ -78,6 +79,7 @@ export const createDecoder: CreateDecoder = async (options = {}) => {
   return {
     backend,
     async decode(source, { budgetMs = DEFAULT_BUDGET_MS }: { budgetMs?: number } = {}) {
+      if (disposed) return []
       const full = await createImageBitmap(source)
       const imageSize = { width: full.width, height: full.height }
       const fullRect: Rect = { x: 0, y: 0, width: full.width, height: full.height }
@@ -112,6 +114,10 @@ export const createDecoder: CreateDecoder = async (options = {}) => {
             }
           }
         }
+      } catch (err) {
+        // 解碼途中 dispose()：照文件回傳空陣列，不 reject（0.3.0 會 reject decoder-crashed）
+        if (disposed) return []
+        throw err
       } finally {
         full.close()
       }
@@ -133,6 +139,9 @@ export const createDecoder: CreateDecoder = async (options = {}) => {
         }),
       )
     },
-    dispose: () => port.dispose(),
+    async dispose() {
+      disposed = true
+      await port.dispose()
+    },
   }
 }

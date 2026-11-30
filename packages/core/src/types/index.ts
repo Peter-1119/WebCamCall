@@ -52,6 +52,12 @@ export type {
   Decoder,
   DecoderOptions,
   CreateDecoder,
+  FrameScanSource,
+  FrameScannerOptions,
+  FrameScannerHotOptions,
+  FrameScanResult,
+  FrameScanner,
+  CreateFrameScanner,
   SupportReport,
   ProbeSupport,
 } from './scanner'

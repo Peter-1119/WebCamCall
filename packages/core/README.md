@@ -5,7 +5,8 @@
 > QUICKSTART 是「5 分鐘跑起來」；這份是「所有能調的東西、為什麼這樣設計、遇到問題怎麼查」。
 > 適用版本：`scanner-core ≥ 0.1.5`、`scanner-vue ≥ 0.1.2`、`scanner-ui ≥ 0.1.2`。
 
-> **從 0.2.x 升到 0.3.0：程式碼不用改**（新增的都是選填欄位，vue / ui 不用升）。但預設行為變了，見 [§24](#24-030-升級說明)。
+> **從 0.2.x 升到 0.3.0 / 0.4.0：程式碼不用改**（新增的都是選填欄位，vue / ui 不用升）。但預設行為變了，見 [§24](#24-030--040-升級說明)。
+> **相機由 App 自己管、要把幀丟進來解**（例如同一個 `<video>` 還要給別的影像辨識用）：用 [§25 `createFrameScanner`](#25-相機由-app-管理createframescanner)，不要拿 `createDecoder` 當逐幀解碼器。
 
 ---
 
@@ -34,7 +35,8 @@
 21. [常見情境食譜](#21-常見情境食譜)
 22. [除錯與疑難排解](#22-除錯與疑難排解)
 23. [部署](#23-部署)
-24. [0.3.0 升級說明](#24-030-升級說明)
+24. [0.3.0 / 0.4.0 升級說明](#24-030--040-升級說明)
+25. [相機由 App 管理：`createFrameScanner`](#25-相機由-app-管理createframescanner)
 
 ---
 
@@ -740,12 +742,16 @@ await decoder.dispose()
 ```
 
 - 建立時就載入 wasm（不等第一次 decode）。
-- 找不到回傳 `[]`，**不會 reject**。
+- 找不到回傳 `[]`，**不會 reject**（只有 Worker 真的掛掉例外）；解碼途中 `dispose()` 也回 `[]`（0.4.0+，0.3.0 會 reject `decoder-crashed`）。
+- 傳入的 `source` 仍歸你：是 ImageBitmap 的話用完自己 `close()`（內部會另外複製一份）。
+- `colorMode`（0.4.0+）：`'auto'`（預設）每一級亮度與 `max(R,G,B)` 各試一次；白底黑碼的場景可設 `'luminance'` 省一半時間。
 - 沒有 ROI / debounce / 節流；`tryHarder` 一律開。
 - 比即時掃描做得多：多尺度（960 / 1280 / 640 / 1920 寬）→ 候選裁切（原尺寸）→ 每一級把所有點陣變體試完。
 - `decode(source, { budgetMs })` 預設 3000 ms 預算，到期回傳目前結果。印刷 QR 約 20 ms，難的點陣碼 0.2–1.5 s。
 - 座標以該影像原始尺寸為準。
 - iPad 實測相簿照片約 50–200 ms。
+- **它是單張搜尋，沒有跨幀狀態**：每次從頭跑完整的多尺度。拿它每隔幾百毫秒解一次相機畫面「能用但不好」——
+  即時掃描的放大級、候選放大 ×3、`lowPass`、記住有效尺度 / 灰階都沒有。相機畫面請用 `createScanner` 或 [§25 `createFrameScanner`](#25-相機由-app-管理createframescanner)。
 
 ---
 
@@ -896,7 +902,7 @@ console.log('[scanner] core', VERSION)   // build 時從 package.json 編進 dis
 
 ---
 
-## 24. 0.3.0 升級說明
+## 24. 0.3.0 / 0.4.0 升級說明
 
 **程式碼不用改。** 新增的選項都有預設值；`@cclemon/scanner-vue` / `-ui` 不用升級（peer 依賴 core `*`）。
 升級方式見 `docs/install.md`（要指定版本，Vite 專案要 `vite --force`）。
@@ -922,6 +928,15 @@ console.log('[scanner] core', VERSION)   // build 時從 package.json 編進 dis
 
 混掃會讓 QR 與 DM 都比單一格式差，數字與建議見 [§10 混掃](#混掃qr--1d--data-matrix各格式拿到哪些加強精準度差多少)。
 
+### 0.4.0（新增，程式碼不用改）
+
+| 新增 / 修正 | 說明 |
+|---|---|
+| `createFrameScanner()` | 相機由 App 管理時的逐幀掃描器，見 §25 |
+| `Decoder.decode()` 途中 `dispose()` | 改成 resolve `[]`（0.3.0 會 reject `decoder-crashed`） |
+| `DecoderOptions.colorMode` | `createDecoder` 可以指定灰階模式 |
+| 內部重構 | `createScanner` 的每幀流程抽成共用模組（`frame-pipeline.ts`），行為不變 |
+
 ### 進階 API 的變更（一般不會用到）
 
 - `createScaleController(options, roi, behavior)`：第三個參數改成選項物件
@@ -929,4 +944,65 @@ console.log('[scanner] core', VERSION)   // build 時從 package.json 編進 dis
 - `DecodeOutput.locatedFormats`（新）：與 `located` 一一對應的候選格式。
 - `DecodeRequest.gray`（新）：`'luminance' | 'max'`；`DecodeRequest.blur`（新）：主幀先 3×3 平滑。
 - `FramePlan.level` 多了 `'up'`。
+
+---
+
+## 25. 相機由 App 管理：`createFrameScanner`
+
+**什麼時候用**：App 已經自己開相機（或同一個 `<video>` 還要給別的影像辨識用）、需要在影片暫停（定格）時繼續解、
+或想自己決定解碼頻率。只是要掃碼的話，用 `createScanner`（§5）最省事。
+
+### 用法
+
+```js
+import { createFrameScanner, QR_FORMATS } from '@cclemon/scanner-core'
+
+const fs = await createFrameScanner({
+  formats: QR_FORMATS,
+  wasm: { wasmUrl },
+  roi: { x: 0.1, y: 0.3, width: 0.8, height: 0.4 }, // 比例；null = 整幀
+  // 其餘與 createScanner 同名、同預設：multi、decodeScale、debounceFrames、rescanDelayMs、dotted、colorMode、lowPass
+})
+
+// 你的迴圈（rAF / rVFC / setTimeout 都可以；定格時照樣呼叫）
+async function tick() {
+  const r = await fs.scan(video)          // 也可以給 canvas / ImageBitmap / <img> / VideoFrame
+  if (r.kind === 'scanned') {
+    for (const d of r.decoded) onCode(d.text) // 通過 debounce 的碼（= createScanner 的 'decoded' 事件）
+    drawBoxes(r.results, r.candidates)        // 這一幀解出的 / 找到位置的（座標 = 來源影像座標）
+  }
+  // r.kind === 'skipped'：'busy'（上一次還沒結束）| 'no-frame'（影片還沒尺寸）| 'disposed'
+  setTimeout(tick, 50)
+}
+
+fs.updateOptions({ formats, roi })  // 熱更新（ROI / 格式變了會重置階梯）
+fs.reset()                          // 換場景 / 重新掃描：清掉跨幀狀態
+await fs.dispose()                  // 可重入；進行中的 scan 回 skipped: 'disposed'
+```
+
+### 為什麼這樣設計
+
+| 設計 | 理由 |
+|---|---|
+| 你送幀、它回結果（不發事件、不排程） | 相機、幀率、要不要定格都是 App 的事；core 只負責「這一幀怎麼解」 |
+| 每次只解一個尺度（約 15–40 ms） | 與 `createScanner` 共用同一份每幀流程：沒結果時逐幀升級（640 → 960 → 全解析度 → 放大級）、灰階在亮度 / `max` 間輪替、找到位置就下一幀放大裁切。**狀態跨幀保留**，解出後記住有效的尺度 / 灰階 |
+| 同一幀重複送也有用 | 定格畫面上每送一次就換一種方法——`createDecoder` 每次做一模一樣的事 |
+| `skipped: 'busy'` 不排隊 | 背壓：永遠解最新的幀，排隊只會累積延遲 |
+| `results` 與 `decoded` 分開 | 要自己做跨幀確認（例如「歸到某個區域後連續 2 次」）就用 `results` 並設 `debounceFrames: 0, rescanDelayMs: 0`；要現成的確認就用 `decoded` |
+| 座標一律是來源影像座標 | 與 `createScanner` 相同，用 `toElementSpace()` 換到畫面 |
+
+### 效果（桌機 Chrome 實測，真 Worker；同一套「累積 2 次即鎖定」規則）
+
+| 素材 | `createDecoder`（每 400 ms，App 輪換輸入尺寸） | `createFrameScanner`（每 50 ms） |
+|---|---|---|
+| 靜態圖（= 定格），兩張彩色 QR 都鎖定 | 3.0 s | **0.9 s** |
+| iPad 近拍影片 12.5 s，兩張都鎖定 | 只鎖定 1 張 | **1.6 s** |
+| 每次耗時（p50） | 175 ms | **28 ms** |
+
+### 注意
+
+- 只有 wasm 後端有完整流程；native（BarcodeDetector）只做解析度階梯與 debounce。
+- Worker 真的掛掉時 `scan()` reject `decoder-crashed`，之後每次都會失敗：dispose 再建。
+- 來源在 `scan()` 呼叫時被讀取（`drawImage`）；ImageBitmap 不會被 close，之後由你處置。
+- 換相機 / 換場景後呼叫 `reset()`，避免沿用上一個場景記住的尺度 / 灰階。
 

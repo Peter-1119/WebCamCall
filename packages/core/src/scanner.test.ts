@@ -12,7 +12,9 @@ vi.mock('./decoder/select', () => ({
   selectBackend: vi.fn(async () => 'wasm'),
   createDecoderPort: (...args: unknown[]) => createPortMock(...(args as [])),
 }))
-vi.mock('./camera/frame-grabber', () => ({
+vi.mock('./camera/frame-grabber', async (importOriginal) => ({
+  // frameSourceSize 等其他 export 用真的；只換掉 grabber
+  ...(await importOriginal<typeof import('./camera/frame-grabber')>()),
   createFrameGrabber: () => ({
     grab: vi.fn(async (_v: unknown, crop: unknown, _w: number, timestamp: number) => ({
       bitmap: { close: vi.fn(), width: 640, height: 360 },

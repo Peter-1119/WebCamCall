@@ -1,10 +1,10 @@
-// QR 即時掃描逐幀模擬：靜態場景（照片 / 合成）每個連續送 N 幀，鏡射 scanner.ts 的非點陣流程——
+// QR 即時掃描逐幀模擬：靜態場景（照片 / 合成）每個連續送 N 幀，鏡射 src/frame-pipeline.ts 的非點陣流程——
 // ScaleController（階梯 / 候選放大 / 放大級）+ ColorCycler（灰階輪替）+ 與 wasm-worker.ts 相同的 zxing 選項。
 // 量每個場景：命中幀數、首次命中幀、「連續 2 幀」確認（= debounceFrames 2 後真的會發 decoded）。
 //
 // 用法：node scripts/sim-qr.mjs [--photos <png...> | --photos-dir <dir> | --sequence <framesDir>] [--synthetic] [--frames 30]
 //       [--color auto|luminance|max] [--upscale 0|2|3] [--roi x,y,w,h] [--verbose]
-// 照片會先縮到 1080 寬（= iPad 後鏡頭 1080p 串流）當成「相機幀」。改 scanner.ts 的流程要同步改這裡。
+// 照片會先縮到 1080 寬（= iPad 後鏡頭 1080p 串流）當成「相機幀」。改 src/frame-pipeline.ts 的流程要同步改這裡。
 import { readdirSync, readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join, resolve } from 'node:path'

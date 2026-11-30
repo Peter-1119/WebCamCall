@@ -1,5 +1,6 @@
 import type { CameraCapabilities, CameraInfo, CameraSettings } from './capabilities'
-import type { DecodedResult, ScanEvent, ScanEventOf, ScanEventType } from './events'
+import type { Candidate, DecodedResult, ScanEvent, ScanEventOf, ScanEventType } from './events'
+import type { Size } from './geometry'
 import type { BarcodeFormat, DecoderBackend } from './formats'
 import type { HotUpdatableOptions, ResolvedScannerOptions, ScannerOptions } from './options'
 import type { ScannerState } from './state'
@@ -113,8 +114,11 @@ export type CreateScanner = (video: HTMLVideoElement, options?: ScannerOptions) 
 // 單張影像解碼（不經過相機）
 // ---------------------------------------------------------------------------
 
-/** {@link Decoder} 的設定：`ScannerOptions` 中與解碼有關的子集。 */
-export type DecoderOptions = Pick<ScannerOptions, 'formats' | 'backend' | 'wasm' | 'multi'>
+/**
+ * {@link Decoder} 的設定：`ScannerOptions` 中與解碼有關的子集。
+ * `colorMode`（0.4.0+）：`'auto'`（預設）每一級亮度與 `max(R,G,B)` 各試一次；固定一種可省一半時間。
+ */
+export type DecoderOptions = Pick<ScannerOptions, 'formats' | 'backend' | 'wasm' | 'multi' | 'colorMode'>
 
 /**
  * 對單張影像解碼。用途：上傳圖片掃描、Phase 7 的整合測試（餵靜態圖片比對兩個後端）。
@@ -127,10 +131,12 @@ export interface Decoder {
    * @param source 任何可畫到 canvas 的來源。座標以該影像的原始尺寸為準。
    * @param options.budgetMs 搜尋預算，預設 3000。單張圖片會做多尺度 + 候選裁切 + 點陣變體的完整搜尋
    *   （即時掃描不做這些），一般印刷碼第一級就解出；到期後回傳目前結果，不會 reject。
-   * @returns 找到的所有條碼（`multi: false` 時最多一個），找不到回傳空陣列，**不會 reject**。
+   * @returns 找到的所有條碼（`multi: false` 時最多一個），找不到回傳空陣列。
+   *   **不會 reject**，只有 Worker 真的掛掉（`decoder-crashed`）例外；解碼途中呼叫 `dispose()` 時回傳空陣列（0.4.0+）。
+   *   傳入的 `source` 仍歸呼叫端（內部會複製一份）：是 ImageBitmap 的話用完自己 `close()`。
    */
   decode(source: ImageBitmapSource, options?: { readonly budgetMs?: number }): Promise<readonly DecodedResult[]>
-  /** 釋放 Worker 與 WASM 資源。可重入。 */
+  /** 釋放 Worker 與 WASM 資源。可重入。進行中的 `decode()` 會 resolve 成空陣列。 */
   dispose(): Promise<void>
 }
 
@@ -139,6 +145,91 @@ export interface Decoder {
  * 後端不可用或格式不支援時 reject 對應的 `ScannerError`。
  */
 export type CreateDecoder = (options?: DecoderOptions) => Promise<Decoder>
+
+// ---------------------------------------------------------------------------
+// 逐幀掃描（相機由 App 管理）
+// ---------------------------------------------------------------------------
+
+/**
+ * {@link FrameScanner.scan} 接受的來源：即時相機的 `<video>`、canvas、ImageBitmap、`<img>`、VideoFrame。
+ * 尺寸：video 用 `videoWidth/Height`、img 用 `naturalWidth/Height`、VideoFrame 用 `displayWidth/Height`、其餘用 `width/height`。
+ */
+export type FrameScanSource = HTMLVideoElement | HTMLCanvasElement | OffscreenCanvas | ImageBitmap | HTMLImageElement | VideoFrame
+
+/**
+ * {@link FrameScanner} 的設定：`ScannerOptions` 中與「每幀怎麼解」有關的子集，預設值與 `createScanner` 相同。
+ * 相機（`camera`）、幀率（`targetFps`）、`emitStats` 不在這裡——排程與相機由 App 負責。
+ */
+export type FrameScannerOptions = Pick<
+  ScannerOptions,
+  'formats' | 'backend' | 'wasm' | 'multi' | 'roi' | 'decodeScale' | 'debounceFrames' | 'rescanDelayMs' | 'dotted' | 'colorMode' | 'lowPass'
+>
+
+/** {@link FrameScanner.updateOptions} 允許的欄位（不含 backend / wasm：要換請 dispose 再建）。 */
+export type FrameScannerHotOptions = Pick<
+  FrameScannerOptions,
+  'formats' | 'multi' | 'roi' | 'decodeScale' | 'debounceFrames' | 'rescanDelayMs' | 'dotted' | 'colorMode' | 'lowPass'
+>
+
+/** {@link FrameScanner.scan} 的結果。 */
+export type FrameScanResult =
+  | {
+      readonly kind: 'scanned'
+      readonly frameId: number
+      /** 來源的原始尺寸；所有座標都在這個座標系。 */
+      readonly imageSize: Size
+      readonly timestamp: number
+      /** 這一幀解出的碼（未經 debounce；`multi: false` 時最多一個，挑離 ROI 中心最近的）。 */
+      readonly results: readonly DecodedResult[]
+      /** 通過 debounce 的碼——與 `createScanner` 的 `'decoded'` 事件同一語意。`debounceFrames: 0` 時等於 `results`（受 rescanDelayMs 影響）。 */
+      readonly decoded: readonly DecodedResult[]
+      /** 找到位置但解不出，以及 debounce 進行中的碼——與 `'candidate'` 事件同一語意。 */
+      readonly candidates: readonly Candidate[]
+      /** Worker 內的解碼耗時（毫秒）。 */
+      readonly decodeMs: number
+    }
+  | {
+      readonly kind: 'skipped'
+      /**
+       * - `'busy'`：上一次 `scan()` 還沒結束（背壓：不排隊，請直接略過這一幀）
+       * - `'no-frame'`：來源還沒有畫面（`<video>` 還沒 loadedmetadata、尺寸 0）
+       * - `'disposed'`：已經 `dispose()`，或掃描途中被 `dispose()` / `reset()` 打斷
+       */
+      readonly reason: 'busy' | 'no-frame' | 'disposed'
+    }
+
+/**
+ * 逐幀掃描器：**相機與排程由 App 管理**，App 把幀送進來，core 跑與 `createScanner` 完全相同的每幀流程
+ * （解析度階梯、放大級、候選放大、灰階輪替、lowPass、點陣處理、debounce），並保留跨幀狀態。
+ *
+ * 適用：App 已經自己開相機（或同一個 `<video>` 還要給別的管線用）、需要在影片暫停（定格）時繼續解、
+ * 或想自己控制解碼頻率。只是要掃碼的話用 `createScanner` 比較省事。
+ *
+ * 與 {@link Decoder}（單張圖片）的差別：Decoder 每次從頭做完整搜尋、沒有跨幀狀態；FrameScanner 每次只解一個尺度
+ * （約 15–40 ms），靠跨幀狀態逐步升級。同一幀重複送（定格）時，每次換一種方法嘗試。
+ */
+export interface FrameScanner {
+  readonly backend: DecoderBackend
+  /**
+   * 解一幀。同一時間只能有一個在進行；重疊呼叫立刻回 `{ kind: 'skipped', reason: 'busy' }`。
+   * 單幀錯誤回 `scanned` + 空結果；**只有 Worker 掛掉時 reject `decoder-crashed`**（之後請 dispose 再建）。
+   * 來源在呼叫時被讀取（`drawImage`），呼叫端之後可以自由處置它；ImageBitmap 不會被 close。
+   * @param options.timestamp 幀的時間戳，預設 `performance.now()`。
+   */
+  scan(source: FrameScanSource, options?: { readonly timestamp?: number }): Promise<FrameScanResult>
+  /** 熱更新設定（不重建解碼器）。ROI / decodeScale / 格式組合變了會重置階梯。 */
+  updateOptions(patch: FrameScannerHotOptions): void
+  /** 清掉跨幀狀態（階梯、候選、灰階 / 點陣輪替、debounce）。換場景、重新掃描時呼叫。進行中的 scan 回 `skipped: 'disposed'`。 */
+  reset(): void
+  /** 釋放 Worker 與 WASM。可重入；進行中的 scan 回 `skipped: 'disposed'`。 */
+  dispose(): Promise<void>
+}
+
+/**
+ * 建立逐幀掃描器（0.4.0+）。wasm 路徑下會在此時載入 WASM。後端不可用或格式不支援時 reject 對應的 `ScannerError`。
+ * 只有 wasm 後端有完整的每幀流程；native（BarcodeDetector）只做解析度階梯與 debounce。
+ */
+export type CreateFrameScanner = (options?: FrameScannerOptions) => Promise<FrameScanner>
 
 // ---------------------------------------------------------------------------
 // 能力探測
