@@ -21,6 +21,11 @@ import type { Quad, ResolvedScannerOptions, Size } from './types'
 
 /** lowPass 只在縮放比 ≥ 這個值的幀做：縮小時的區域平均本身就是低通，再平滑會傷到小碼（2.5 px/模組 30 → 24/30）。 */
 const LOWPASS_MIN_SCALE = 0.9
+/**
+ * multi 模式找到新的碼之後，最多再「探索」幾幀（整幀換尺度 / 灰階找別的碼）。找到新的碼就重新計時；
+ * 超過就回到「鎖在有效設定」的一般行為。≈ 兩輪階梯（15 fps 約 2.7 s）。
+ */
+const MULTI_EXPLORE_FRAMES = 40
 /** 混掃（QR / 1D + DM）時放大級只停幾幀：放大幀不跑點陣處理，停滿 5 幀會讓 DM 影片命中 52 → 42。 */
 const MIXED_UP_DWELL_FRAMES = 2
 /** 點陣模式：找到位置後，追蹤裁切連續幾幀沒解出才放掉。 */
@@ -92,12 +97,13 @@ export function createFramePipeline(getOpts: () => PipelineOptions) {
   // 把 QR 的小碼 / 彩色標籤加強全部關掉（實測 QR 影片：0.4 s → 12 s 才確認）。純 DM 的流程不變。
   const makeScale = (): ScaleController => {
     const o = getOpts()
-    if (!dottedEnabled()) return createScaleController(o.decodeScale, o.roi)
+    if (!dottedEnabled()) return createScaleController(o.decodeScale, o.roi, { rezoomSameRect: o.multi })
     return createScaleController(hasNonDm() ? o.decodeScale : { ...o.decodeScale, upscale: 0 }, o.roi, {
       trackFrames: DOTTED_TRACK_FRAMES,
       zoomUpscale: false,
       skipSameWidth: false,
       upDwellFrames: MIXED_UP_DWELL_FRAMES,
+      rezoomSameRect: o.multi,
     })
   }
   let scale = makeScale()
@@ -105,6 +111,14 @@ export function createFramePipeline(getOpts: () => PipelineOptions) {
   const colorCycler = createColorCycler(() => getOpts().colorMode)
   /** 上一幀定位到的候選寬度（影像座標 px），用來估膨脹核；沒有就盲目輪替。 */
   let lastLocatedWidth: number | null = null
+  /**
+   * multi：上一幀解出了一部分、剩下的候選排了放大 → 這些放大幀的灰階要輪流換。
+   * 整幀的灰階已經鎖在「解出第一個碼」的那一種，剩下的碼可能需要另一種（實測：兩張彩色 QR 一張只在亮度、一張只在 max 解得出）。
+   */
+  let leftoverZooms = 0
+  let leftoverFlip = false
+  /** multi：還剩幾幀可以探索（見 MULTI_EXPLORE_FRAMES）。 */
+  let exploreLeft = 0
 
   /**
    * 處理一幀。來源還沒有畫面（0×0）回傳 `null`。
@@ -129,7 +143,11 @@ export function createFramePipeline(getOpts: () => PipelineOptions) {
     let request: DecodeRequest = { formats: opts.formats, multi: opts.multi, tryHarder: plan.level !== 'base' }
     if (port.backend === 'wasm') {
       // 候選放大幀沿用找到候選那一幀的灰階（候選常常只在 max 下才定位得到，換回亮度就解不出）
-      gray = plan.level === 'zoom' ? colorCycler.current : colorCycler.next()
+      if (plan.level === 'zoom' && leftoverZooms > 0) {
+        // multi 的剩餘候選放大：在目前鎖定的灰階與另一種之間輪流
+        const cur = colorCycler.current
+        gray = opts.colorMode === 'auto' && leftoverFlip ? (cur === 'max' ? 'luminance' : 'max') : cur
+      } else gray = plan.level === 'zoom' ? colorCycler.current : colorCycler.next()
       if (gray === 'max') request = { ...request, gray }
       // 原尺寸 / 放大的幀先平滑（拍螢幕的像素網格）；縮小的幀已經有區域平均。純 DM 不做（點陣流程不變）
       if (opts.lowPass && frame.scale >= LOWPASS_MIN_SCALE && !(dottedEnabled() && !hasNonDm())) request = { ...request, blur: true }
@@ -157,8 +175,17 @@ export function createFramePipeline(getOpts: () => PipelineOptions) {
     const out: DecodeOutput = await port.decode(frame, request)
     if (!isCurrent()) return null
 
-    // aux 命中是追蹤裁切（亮度）解出的，不代表這個灰階模式有效
-    if (gray) colorCycler.report(gray, out.results.length > 0 && !out.fromAux)
+    const leftoverFrame = plan.level === 'zoom' && leftoverZooms > 0
+    if (leftoverFrame) {
+      leftoverZooms--
+      // 這次沒解出 → 下一次剩餘候選放大換另一種灰階
+      if (out.results.length === 0) leftoverFlip = !leftoverFlip
+      // 解出了 → ScaleController 下一幀會繼續放大同一處（湊 debounce 的連續幀）：沿用這次有效的灰階，
+      // 不要換回整幀鎖定的那一種（否則只在另一種灰階解得出的碼，連續第二幀就失敗）
+      else leftoverZooms++ // 佇列裡多了一個「續放大」，它也算剩餘候選放大
+    }
+    // aux 命中是追蹤裁切（亮度）解出的，不代表這個灰階模式有效；剩餘候選放大幀用的是試探性的灰階，也不回報
+    if (gray && !leftoverFrame) colorCycler.report(gray, out.results.length > 0 && !out.fromAux)
     if (dotted) {
       // 只有「整幀的這個變體」命中才記住（sticky）。aux / 就地候選裁切的命中用的是裁切變體（帶 hat），
       // 記到整幀輪替器上會把它鎖在一個根本沒被試過、或沒有命中的變體上（與 sim-live.mjs 一致）。
@@ -179,16 +206,32 @@ export function createFramePipeline(getOpts: () => PipelineOptions) {
     }
     const located = locatedPairs.map((x) => x.quad)
 
-    if (results.length > 0) scale.report('decoded', imageSize, results[0]!.quad, undefined, out.auxMiss)
-    else if (locatedPairs.length > 0) {
-      // 點陣模式下只有 QR / 1D 候選放大；DM（或認不出格式的）候選原尺寸 + 點陣變體
-      const f = locatedPairs[0]!.format
-      const upscaleZoom = !dottedEnabled() || (f !== null && f !== 'data_matrix')
-      scale.report('located', imageSize, locatedPairs[0]!.quad, undefined, out.auxMiss, upscaleZoom)
+    // 點陣模式下只有 QR / 1D 候選放大；DM（或認不出格式的）候選原尺寸 + 點陣變體
+    const upscaleFor = (f: (typeof locatedPairs)[number]['format']) => !dottedEnabled() || (f !== null && f !== 'data_matrix')
+    // debounce 只在「這一幀看得到的範圍」判定消失：放大幀只看裁切，aux 命中只看追蹤裁切
+    const region = out.fromAux && plan.aux ? plan.aux.crop : plan.crop
+    // multi：這一幀有沒有「新」的碼（之前還沒確認的）→ 重新開始計時探索
+    const newCode = opts.multi && results.some((r) => !debouncer.isSettled(r.text))
+    const exploring = opts.multi && exploreLeft > 0
+    const { decoded, pending } = debouncer.process(results, region, exploring)
+    if (newCode) exploreLeft = MULTI_EXPLORE_FRAMES
+
+    if (results.length > 0) {
+      // multi：解出一部分、還有找到位置但解不出的 → 交給 ScaleController 排放大（否則會停在這一級、另一個碼永遠解不出）
+      const leftover = opts.multi && !leftoverFrame ? locatedPairs.slice(0, 3).map((x) => ({ quad: x.quad, upscale: upscaleFor(x.format) })) : []
+      // multi：解出的碼都已確認 → 不必再顧著它們，整幀繼續探索（灰階放掉鎖定、階梯照常升級）找別的碼。
+      // 不管這一幀有沒有看到其他候選：另一個碼常常在「解得出第一個碼」的那一級連位置都找不到（實測：鎖在 960 / max
+      // 之後每幀都只解出同一張、另一張連 located 都沒有）。還沒確認時先不動，否則只在某種灰階 / 尺度解得出的碼
+      // 會隔幀出現、debounce 湊不滿。單碼模式不受影響。
+      const keepSearching = opts.multi && exploreLeft > 0 && plan.level !== 'zoom' && results.every((r) => debouncer.isSettled(r.text))
+      scale.report('decoded', imageSize, results[0]!.quad, undefined, out.auxMiss, undefined, leftover.length ? leftover : undefined, keepSearching)
+      if (leftover.length && plan.level !== 'zoom') leftoverZooms = leftover.length
+      if (keepSearching) colorCycler.release()
+    } else if (locatedPairs.length > 0) {
+      scale.report('located', imageSize, locatedPairs[0]!.quad, undefined, out.auxMiss, upscaleFor(locatedPairs[0]!.format))
     } else scale.report('none', imageSize, undefined, out.candidates, out.auxMiss)
     lastLocatedWidth = located.length > 0 ? quadBounds(located[0]!).width : results.length > 0 ? quadBounds(results[0]!.quad).width : null
-
-    const { decoded, pending } = debouncer.process(results)
+    if (exploreLeft > 0 && plan.level !== 'zoom') exploreLeft--
     return { frameId, imageSize, timestamp, plan, results, located, decoded, pending, decodeMs: out.decodeMs }
   }
 
@@ -202,7 +245,7 @@ export function createFramePipeline(getOpts: () => PipelineOptions) {
       const next = getOpts()
       const dottedOf = (o: PipelineOptions) => (o.dotted === 'auto' ? o.formats.includes('data_matrix') : o.dotted)
       const mixedOf = (o: PipelineOptions) => o.formats.some((f) => f !== 'data_matrix')
-      if (next.roi !== prev.roi || next.decodeScale !== prev.decodeScale || dottedOf(next) !== dottedOf(prev) || mixedOf(next) !== mixedOf(prev)) scale = makeScale()
+      if (next.roi !== prev.roi || next.decodeScale !== prev.decodeScale || next.multi !== prev.multi || dottedOf(next) !== dottedOf(prev) || mixedOf(next) !== mixedOf(prev)) scale = makeScale()
       if (next.colorMode !== prev.colorMode) colorCycler.reset()
       debouncer.update({ debounceFrames: next.debounceFrames, rescanDelayMs: next.rescanDelayMs })
     },
@@ -213,6 +256,9 @@ export function createFramePipeline(getOpts: () => PipelineOptions) {
       dottedCycler.reset()
       colorCycler.reset()
       lastLocatedWidth = null
+      leftoverZooms = 0
+      leftoverFlip = false
+      exploreLeft = 0
     },
     /** 換鏡頭時：階梯、debounce、灰階輪替重來（點陣輪替保留，與 0.3.0 的 switchCamera 相同）。 */
     resetForNewCamera() {

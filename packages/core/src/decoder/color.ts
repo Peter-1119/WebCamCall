@@ -47,6 +47,11 @@ export function createColorCycler(mode: () => ColorMode) {
         misses = 0
       }
     },
+    /** 立刻放掉鎖定、回到輪替（multi：已解出的碼都確認了，但還有別的碼沒解出）。 */
+    release() {
+      sticky = null
+      misses = 0
+    },
     reset() {
       last = 'luminance'
       flip = false

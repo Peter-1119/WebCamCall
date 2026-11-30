@@ -928,6 +928,13 @@ console.log('[scanner] core', VERSION)   // build 時從 package.json 編進 dis
 
 混掃會讓 QR 與 DM 都比單一格式差，數字與建議見 [§10 混掃](#混掃qr--1d--data-matrix各格式拿到哪些加強精準度差多少)。
 
+### 0.4.1（修正，程式碼不用改）
+
+| 修正 | 說明 |
+|---|---|
+| `multi: true` 解出一張後鎖死、另一張永遠解不出 | 解出的碼確認後繼續探索（有時限）；剩下的候選逐一放大、灰階輪流；放大幀解出後重用同一塊裁切（單碼模式不變） |
+| debounce 在放大幀把裁切外的碼當成消失 | 只在這一幀看得到的範圍判定消失；探索期間不算「離開畫面」（不會重複發） |
+
 ### 0.4.0（新增，程式碼不用改）
 
 | 新增 / 修正 | 說明 |
@@ -1005,4 +1012,7 @@ await fs.dispose()                  // 可重入；進行中的 scan 回 skipped
 - Worker 真的掛掉時 `scan()` reject `decoder-crashed`，之後每次都會失敗：dispose 再建。
 - 來源在 `scan()` 呼叫時被讀取（`drawImage`）；ImageBitmap 不會被 close，之後由你處置。
 - 換相機 / 換場景後呼叫 `reset()`，避免沿用上一個場景記住的尺度 / 灰階。
+- `updateOptions({ roi })` 只要 ROI 變了就重建階梯（從 base 重新升級）：拖曳 / 縮放畫面時，拖曳結束再更新，不要每個 pointermove 都更新。
+- **`multi: true`**（0.4.1+）：解出的碼確認後，會繼續換尺度 / 灰階找畫面裡其他的碼（找到新碼後最多約 40 幀），
+  找到位置但解不出的候選也會逐一放大。`createScanner` 的 multi 模式同樣適用。
 

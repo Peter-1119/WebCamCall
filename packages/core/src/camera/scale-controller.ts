@@ -59,6 +59,11 @@ export interface ScaleBehavior {
    * 停太久會吃掉 DM 的發現幀（實測停 5 幀 DM 影片 52 → 42）。
    */
   readonly upDwellFrames?: number
+  /**
+   * 放大幀解出後的續放大要不要**重用同一塊裁切**（multi 用：候選框常框住兩個碼，改裁成第一個碼周圍會兩個都丟）。
+   * 預設 false = 以第一個結果重新裁（0.4.0 的行為；點陣 DM 實測重裁比較好）。
+   */
+  readonly rezoomSameRect?: boolean
 }
 
 /**
@@ -66,7 +71,7 @@ export interface ScaleBehavior {
  */
 export function createScaleController(options: Required<DecodeScaleOptions>, roi: Roi | null, behavior: ScaleBehavior | number = {}) {
   const b: ScaleBehavior = typeof behavior === 'number' ? { trackFrames: behavior } : behavior
-  const { trackFrames = 0, zoomUpscale = true, skipSameWidth = true, upDwellFrames = options.escalateAfterFrames } = b
+  const { trackFrames = 0, zoomUpscale = true, skipSameWidth = true, upDwellFrames = options.escalateAfterFrames, rezoomSameRect = false } = b
   const factor = options.upscale >= 2 ? options.upscale : 0
   /** 階梯：基準 + 升級 + （有開）放大級。放大級在陣列裡用 -1 表示。 */
   const ladder = [options.base, ...options.ladder, ...(factor ? [-1] : [])]
@@ -76,6 +81,8 @@ export function createScaleController(options: Required<DecodeScaleOptions>, roi
   const zoomQueue: { rect: Rect; up: boolean }[] = []
   /** 上一個放大幀有沒有放大（解出後繼續放大同一處時沿用）。 */
   let lastZoomUp = false
+  /** 上一個放大幀的裁切（解出後原樣再放大一次）。 */
+  let lastZoomRect: Rect | null = null
   let track: { rect: Rect; symbolWidth: number; misses: number } | null = null
   /** 上一個 plan 是不是候選放大幀：放大幀的 `located` 不再排放大，否則會一直放大同一個解不出的候選。 */
   let lastWasZoom = false
@@ -89,6 +96,7 @@ export function createScaleController(options: Required<DecodeScaleOptions>, roi
     if (next) {
       const zoom = next.rect
       lastZoomUp = next.up
+      lastZoomRect = zoom
       const tw = next.up && factor ? Math.min(ZOOM_MAX_WIDTH, Math.round(zoom.width * factor)) : 0
       return { crop: zoom, targetWidth: tw > zoom.width ? tw : 0, level: 'zoom', ...aux }
     }
@@ -121,18 +129,35 @@ export function createScaleController(options: Required<DecodeScaleOptions>, roi
    * @param auxMiss 這幀有 aux 裁切但沒在裡面解出（追蹤 miss）
    * @param upscaleZoom `located` 的候選要不要放大；不給 = 建構時的 `zoomUpscale`。
    *   混掃（QR + DM）時由呼叫端依候選格式決定：QR / 1D 放大，DM 原尺寸（膨脹核依原尺寸調校）。
+   * @param leftover `decoded` 時**還沒解出的候選**（multi 模式）：每個都排一次候選放大（各自決定放不放大）。
+   *   不給的話，解出一個就停在這一級、不再看其他候選——multi 模式下另一個碼會永遠解不出來。
+   * @param keepSearching `decoded` 但還要繼續找（multi：解出的碼都已確認、還有別的候選）：不停在這一級，照常累計 miss 往下升級。
    */
-  function report(outcome: DecodeOutcome, image: Size, quad?: Quad<'image'>, candidates?: readonly Rect[], auxMiss = false, upscaleZoom = zoomUpscale) {
+  function report(
+    outcome: DecodeOutcome,
+    image: Size,
+    quad?: Quad<'image'>,
+    candidates?: readonly Rect[],
+    auxMiss = false,
+    upscaleZoom = zoomUpscale,
+    leftover?: readonly { readonly quad: Quad<'image'>; readonly upscale: boolean }[],
+    keepSearching = false,
+  ) {
     if (auxMiss && track && ++track.misses >= trackFrames) track = null
     if (outcome === 'decoded') {
-      misses = 0
+      if (!keepSearching) misses = 0
       if (quad) {
         setTrack(quad, image)
         // 放大幀解出：下一幀繼續放大同一處。否則下一幀回到整幀（解不出）→ 再放大，命中變成隔幀出現，
         // debounce 要「連續」N 幀永遠湊不滿，只有放大才解得出的碼就永遠不會發 decoded。碼離開畫面就自然回到階梯。
-        if (lastWasZoom && options.zoomToCandidate) pushZoom(expandRect(quadBounds(quad), ZOOM_PADDING, roiToImageRect(roi, image)), lastZoomUp)
+        // multi（rezoomSameRect）：重用**剛才那塊**裁切——候選框常框住兩個碼，改裁成第一個碼的周圍會讓它反而解不出、
+        // 另一個碼被切掉，兩個都湊不到連續幀（實測 debounce 2 時兩張都不發）。單碼 / 點陣維持以結果重裁（DM 實測較好）
+        if (lastWasZoom && options.zoomToCandidate) pushZoom((rezoomSameRect ? lastZoomRect : null) ?? expandRect(quadBounds(quad), ZOOM_PADDING, roiToImageRect(roi, image)), lastZoomUp)
       }
-      return
+      // multi：還有找到位置但解不出的候選 → 下一幀起逐一放大（放大幀自己的 leftover 不再排，避免卡死）
+      if (leftover && options.zoomToCandidate && !lastWasZoom) for (const l of leftover) pushZoom(expandRect(quadBounds(l.quad), ZOOM_PADDING, roiToImageRect(roi, image)), l.upscale)
+      if (!keepSearching) return
+      // 繼續找：不清 miss、往下升級（下面共用的升級邏輯）
     }
     if (outcome === 'located' && quad) {
       // 放大幀自己回報的候選不再排放大：同一塊原尺寸裁切再解一次結果不會變，只會把掃描卡死在這個候選上
@@ -179,6 +204,7 @@ export function createScaleController(options: Required<DecodeScaleOptions>, roi
       track = null
       lastWasZoom = false
       lastZoomUp = false
+      lastZoomRect = null
     },
   }
 }

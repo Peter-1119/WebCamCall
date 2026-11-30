@@ -79,6 +79,9 @@ packages/
   `createFrameScanner` = pipeline + 背壓 + 拉模式結果（相機由 App 管理、可定格重複送同一幀）。
   `createDecoder` 是單張搜尋、沒有跨幀狀態，**不要推薦當逐幀解碼器**（實測同一張圖 3.0 s vs createFrameScanner 0.9 s）。
   sim-qr / sim-live 鏡射 pipeline，改 pipeline 要同步改它們。
+- **multi 模式**（0.4.1）：解出的碼都確認後繼續探索（灰階放掉鎖定、階梯升級，找到新碼後最多 40 幀），剩下的候選排放大、
+  放大幀灰階輪流；放大幀解出後續放大**重用同一塊裁切**（只在 multi；單碼 / DM 照舊以結果重裁，DM 影片重用裁切會 68.8 → 66.5）。debounce 只在 `region`（這一幀看的範圍）判定消失，探索幀 holdAbsent
+  （不算離開畫面）。單碼模式完全不變。sim-qr 不模擬 multi，multi 用 Chrome 逐幀驗證。
 - sim-live 對微小擾動與 CPU 負載都敏感（同版本 ±4 幀；機器忙時 40 ms 預算會截斷變體）：比較兩版要跑多個起始幀
   （`files.slice(k)`）看分佈，並配合與路徑無關的指標（oracle 裁切逐變體命中、定位召回）。
 - 狀態機轉移表是 `STATE_TRANSITIONS` 常數，`pause()`/`resume()` 非法狀態同步 throw，

@@ -32,6 +32,41 @@ describe('debounce', () => {
     expect(third.pending).toHaveLength(0)
   })
 
+  it('region：裁切外的碼不算「消失」（multi 的放大幀只看另一個碼的周圍）', () => {
+    const d = createDebouncer({ debounceFrames: 2, rescanDelayMs: 0 }, clock().now)
+    d.process([sym('A')]) // A 在 (5, 5)
+    d.process([], { x: 500, y: 500, width: 100, height: 100 }) // 只看了別處
+    expect(d.process([sym('A')]).decoded.map((s) => s.text)).toEqual(['A']) // 計數沒被清掉 → 第 2 次就確認
+  })
+
+  it('region：裁切內沒看到才算消失', () => {
+    const d = createDebouncer({ debounceFrames: 2, rescanDelayMs: 0 }, clock().now)
+    d.process([sym('A')])
+    d.process([], { x: 0, y: 0, width: 100, height: 100 }) // 看了 A 的位置、沒看到
+    expect(d.process([sym('A')]).pending[0]?.progress.seen).toBe(1)
+  })
+
+  it('holdAbsent：探索幀看不到的時間不算「離開畫面」，回來時不會重複發出', () => {
+    const c = clock()
+    const d = createDebouncer({ debounceFrames: 1, rescanDelayMs: 1500 }, c.now)
+    expect(d.process([sym('A')]).decoded).toHaveLength(1)
+    for (let i = 0; i < 30; i++) {
+      c.advance(100)
+      d.process([], undefined, true) // 探索中，A 不在這一幀（3 秒）
+    }
+    c.advance(100)
+    expect(d.process([sym('A')]).decoded).toHaveLength(0) // 沒有重複發
+  })
+
+  it('不是探索幀時，離開超過 rescanDelayMs 照常可以再發', () => {
+    const c = clock()
+    const d = createDebouncer({ debounceFrames: 1, rescanDelayMs: 1500 }, c.now)
+    d.process([sym('A')])
+    c.advance(2000)
+    d.process([])
+    expect(d.process([sym('A')]).decoded).toHaveLength(1)
+  })
+
   it('a missing frame resets the counter', () => {
     const d = createDebouncer({ debounceFrames: 2, rescanDelayMs: 0 }, clock().now)
     d.process([sym('A')])

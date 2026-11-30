@@ -137,6 +137,70 @@ describe('createFrameScanner', () => {
     expect(grabCalls.at(-1)!.crop).toEqual({ x: 540, y: 960, width: 540, height: 960 })
   })
 
+  it('multi：解出 A、B 只找到位置 → 之後對 B 放大，B 只在另一種灰階解得出時也能解出（不卡在 A 的設定）', async () => {
+    const fs = await createFrameScanner({ formats: ['qr_code'], multi: true, debounceFrames: 2, roi: null })
+    const qa = rectToQuad({ x: 100, y: 900, width: 100, height: 100 })
+    const qb = rectToQuad({ x: 800, y: 900, width: 100, height: 100 })
+    // 模擬：整幀只解得出 A（亮度），B 找到位置；B 只有在「放大 + max」時解得出
+    decodeMock.mockImplementation(async (frame, req) => {
+      const zoomOnB = frame.crop.x > 600 && frame.crop.width < 400
+      if (zoomOnB) {
+        return req.gray === 'max'
+          ? { results: [{ text: 'B', format: 'qr_code', quad: qb, rawBytes: null }], located: [], decodeMs: 1 }
+          : { results: [], located: [qb], locatedFormats: ['qr_code'], decodeMs: 1 }
+      }
+      return req.gray === 'max'
+        ? { results: [], located: [qa, qb], locatedFormats: ['qr_code', 'qr_code'], decodeMs: 1 }
+        : { results: [{ text: 'A', format: 'qr_code', quad: qa, rawBytes: null }], located: [qb], locatedFormats: ['qr_code'], decodeMs: 1 }
+    })
+    const seen = new Set<string>()
+    const decoded = new Set<string>()
+    for (let i = 0; i < 20; i++) {
+      const r = await fs.scan(canvasLike())
+      if (r.kind !== 'scanned') continue
+      for (const x of r.results) seen.add(x.text)
+      for (const x of r.decoded) decoded.add(x.text)
+    }
+    expect([...seen].sort()).toEqual(['A', 'B'])
+    expect([...decoded].sort()).toEqual(['A', 'B']) // debounce 也湊得到：放大幀不會把 A 的計數清掉、B 的續放大沿用 max
+  })
+
+  it('multi：B 在「解得出 A 的設定」下連位置都找不到 → 解出的碼確認後繼續探索（升級 / 換灰階），B 也解得出', async () => {
+    const fs = await createFrameScanner({ formats: ['qr_code'], multi: true, debounceFrames: 0, rescanDelayMs: 0, roi: null, decodeScale: { escalateAfterFrames: 2 } })
+    const qa = rectToQuad({ x: 100, y: 900, width: 100, height: 100 })
+    const qb = rectToQuad({ x: 800, y: 900, width: 100, height: 100 })
+    // A：只在 base（640）+ 亮度解得出；B：只在 1280 + max 解得出，其他設定下 B 連 located 都沒有
+    decodeMock.mockImplementation(async (frame, req) => {
+      const w = Math.round(frame.crop.width * frame.scale)
+      const results = []
+      if (w === 640 && (req.gray ?? 'luminance') === 'luminance') results.push({ text: 'A', format: 'qr_code' as const, quad: qa, rawBytes: null })
+      if (w === 1280 && req.gray === 'max') results.push({ text: 'B', format: 'qr_code' as const, quad: qb, rawBytes: null })
+      return { results, located: [], decodeMs: 1 }
+    })
+    const seen = new Set<string>()
+    for (let i = 0; i < 40; i++) {
+      const r = await fs.scan(canvasLike(2000, 3000))
+      if (r.kind === 'scanned') for (const x of r.results) seen.add(x.text)
+    }
+    expect([...seen].sort()).toEqual(['A', 'B'])
+  })
+
+  it('單碼模式不受影響：解出後鎖定（不探索）', async () => {
+    const fs = await createFrameScanner({ formats: ['qr_code'], multi: false, debounceFrames: 0, rescanDelayMs: 0, roi: null })
+    decodeMock.mockResolvedValue(hit('A'))
+    for (let i = 0; i < 12; i++) await fs.scan(canvasLike())
+    const widths = new Set(grabCalls.map((c) => c.targetWidth))
+    expect(widths).toEqual(new Set([640])) // 一直停在 base
+  })
+
+  it('multi 探索有時限：沒有新的碼超過 ~40 幀後回到鎖定（不再換尺度）', async () => {
+    const fs = await createFrameScanner({ formats: ['qr_code'], multi: true, debounceFrames: 0, rescanDelayMs: 0, roi: null, decodeScale: { escalateAfterFrames: 2 } })
+    decodeMock.mockResolvedValue(hit('A')) // A 在任何設定下都解得出
+    for (let i = 0; i < 120; i++) await fs.scan(canvasLike(2000, 3000))
+    const late = grabCalls.slice(-20).map((c) => c.targetWidth)
+    expect(new Set(late).size).toBe(1) // 最後 20 幀停在同一級
+  })
+
   it('lowPass：只在原尺寸 / 放大的幀要求平滑（base 縮小幀不做）', async () => {
     const fs = await createFrameScanner({ roi: null, decodeScale: { escalateAfterFrames: 1 } })
     decodeMock.mockResolvedValue(empty)

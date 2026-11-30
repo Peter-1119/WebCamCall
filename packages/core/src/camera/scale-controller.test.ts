@@ -151,6 +151,30 @@ describe('scale controller', () => {
     expect(sc.tracking).toBe(true)
   })
 
+  it('multi：decoded 但還有沒解出的候選（leftover）→ 下一幀起逐一放大；放大幀自己的 leftover 不再排', () => {
+    const sc = createScaleController({ ...opts, upscale: 3 }, null)
+    const a = rectToQuad({ x: 100, y: 500, width: 100, height: 100 })
+    const b = rectToQuad({ x: 900, y: 500, width: 100, height: 100 })
+    sc.report('decoded', image, a, undefined, false, true, [{ quad: b, upscale: true }])
+    const z = sc.plan(image)
+    expect(z.level).toBe('zoom')
+    expect(z.crop.x).toBeGreaterThan(800) // 放大的是 B，不是 A
+    expect(z.targetWidth).toBe(450)
+    // 放大幀回報 decoded + leftover：只續放大自己（湊 debounce），不再排 leftover
+    sc.report('decoded', image, b, undefined, false, true, [{ quad: a, upscale: true }])
+    const z2 = sc.plan(image)
+    expect(z2.level).toBe('zoom')
+    expect(z2.crop.x).toBeGreaterThan(800)
+    sc.report('none', image)
+    expect(sc.plan(image).level).toBe('base')
+  })
+
+  it('沒有 leftover 的 decoded 行為不變（單碼模式）', () => {
+    const sc = createScaleController({ ...opts, upscale: 3 }, null)
+    sc.report('decoded', image, rectToQuad({ x: 100, y: 500, width: 100, height: 100 }))
+    expect(sc.plan(image).level).toBe('base')
+  })
+
   it('upscale 0：沒有放大級，候選裁切原尺寸', () => {
     const sc = createScaleController({ ...opts, upscale: 0 }, null)
     sc.report('located', image, rectToQuad({ x: 900, y: 500, width: 100, height: 100 }))
